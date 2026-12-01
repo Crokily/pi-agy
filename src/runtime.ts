@@ -187,7 +187,6 @@ class Binding {
   /** AGY's own tools for files and commands are off: the host said so, or the conversation has no host tools. */
   nativeOff = false;
   config: ConfigOption[] = [];
-  models: string[] = [];
   turn: Turn | undefined;
   /** The command environment last written for the session. */
   envFile: string | undefined;
@@ -720,7 +719,6 @@ export class AgyRuntime {
     binding.agyId = info.sessionId;
     binding.process = agy;
     binding.config = info.configOptions ?? [];
-    binding.models = (info.models?.availableModels ?? []).map((entry) => entry.modelId);
     this.#byAgyId.set(info.sessionId, binding);
     binding.envFile = undefined;
     if (fresh) binding.saw(0, "");
@@ -732,8 +730,9 @@ export class AgyRuntime {
   async #configure(binding: Binding, model: Model<Api>, level: string | undefined): Promise<void> {
     const option = (id: string) => binding.config.find((each) => each.id === id)?.currentValue;
     if (option("model") === model.id && (!level || option("thought_level") === level)) return;
-    const combined = level ? `${model.id}-${level}` : undefined;
-    const value = combined && binding.models.includes(combined) ? combined : model.id;
+    // AGY names a model with its level, such as gemini-4-neon-xhigh, as `agy models` lists it; a model without
+    // levels, such as an Orchestrator, by its name alone.
+    const value = level ? `${model.id}-${level}` : model.id;
     const set = async (configId: string, value: string) => {
       const result = await binding.process!.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", { sessionId: binding.agyId, configId, value });
       if (result.configOptions) binding.config = result.configOptions;
