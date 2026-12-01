@@ -100,12 +100,13 @@ export function creditsProblem(path = agySettingsPath()): string | undefined {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     return `pi-agy cannot read AGY's settings (${path}), so it cannot tell whether AI credits are off: ${(error as Error).message}`;
   }
-  let settings: { useG1Credits?: unknown };
+  let settings: { useG1Credits?: unknown } | null;
   try {
-    settings = JSON.parse(withoutComments(text.replace(/^\uFEFF/, ""))) as { useG1Credits?: unknown };
+    settings = JSON.parse(withoutComments(text.replace(/^\uFEFF/, ""))) as { useG1Credits?: unknown } | null;
   } catch {
-    return `pi-agy cannot read AGY's settings (${path}), so it cannot tell whether AI credits are off`;
+    settings = null;
   }
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) return `pi-agy cannot read AGY's settings (${path}), so it cannot tell whether AI credits are off`;
   if (settings.useG1Credits === undefined || settings.useG1Credits === false) return undefined;
   return `AI credits are on in AGY (useG1Credits in ${path}): when the subscription's quota runs out, AGY would spend paid credits. pi-agy does not run with them on. Turn "Use AI Credits" off in agy's /config, or set "useG1Credits": false.`;
 }
@@ -122,7 +123,7 @@ function withoutComments(text: string): string {
       out += string;
       index += string.length - 1;
     } else if (char === "/" && text[index + 1] === "/") {
-      while (index < text.length && text[index] !== "\n") index++;
+      while (index < text.length && text[index] !== "\n" && text[index] !== "\r") index++;
       out += "\n";
     } else if (char === "/" && text[index + 1] === "*") {
       const close = text.indexOf("*/", index + 2);

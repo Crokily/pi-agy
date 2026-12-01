@@ -106,6 +106,29 @@ describe("one AGY turn for one run of pi", () => {
   });
 });
 
+describe("aborts and retries", () => {
+  it("ends at once, and sends nothing, when pi aborts the request before it starts", async () => {
+    const agy = runtime();
+    const controller = new AbortController();
+    controller.abort();
+    const message = await answer(agy, [system(), user("say hi")], { signal: controller.signal });
+    expect(message.stopReason).toBe("aborted");
+    expect(events().some((entry) => entry.method === "session/prompt")).toBe(false);
+  });
+
+  it("does not start over when pi asks again for an answer a crash kept it from keeping", async () => {
+    const messages = [system(), user("say one")];
+    await answer(runtime(), messages);
+    for (const each of runtimes) each.cleanup();
+    // pi did not keep the answer: it asks with the same messages.
+    const again = await answer(runtime(), messages);
+    expect(again.stopReason).toBe("stop");
+    const log = events();
+    expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+    expect(log.filter((entry) => entry.method === "session/prompt").at(-1)?.params?.prompt?.[0]?.text).toMatch(/did not get your last answer/);
+  });
+});
+
 describe("sessions", () => {
   it("resumes the AGY session after a restart, and sends only what AGY has not seen", async () => {
     const messages = [system(), user("say one")];
@@ -191,7 +214,7 @@ describe("pi-agy's hooks", () => {
     const sessionId = events().find((entry) => entry.method === "session/prompt")?.params?.sessionId;
     const command = await hook(agy, { hookEventName: "PreToolUse", conversationId: sessionId, toolCall: { name: "run_command", args: { CommandLine: "ls" } } });
     expect(command.decision).toBe("deny");
-    expect(command.reason).toContain("mcp_pi_bash");
+    expect(command.reason).toContain("mcp_pi_");
   });
 
   it("masks known secrets in the output of AGY's commands", async () => {
