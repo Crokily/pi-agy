@@ -1,13 +1,47 @@
 {
-  "name": "pi-agy",
+  "name": "@pots/pi-agy",
   "version": "0.1.0",
   "description": "Gemini and the other models of a Google AI subscription in pi and Pots, through Google's unmodified Antigravity CLI (agy acp)",
   "type": "module",
   "license": "MIT",
-  "keywords": ["pi-package", "pi-extension", "gemini", "agy", "acp", "provider"],
-  "pi": { "extensions": ["./src/index.ts"] },
-  "engines": { "node": ">=24" },
-  "files": ["src", "bin", "README.md", "LICENSE"],
+  "author": "Crokily",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Crokily/pi-agy.git"
+  },
+  "homepage": "https://github.com/Crokily/pi-agy#readme",
+  "bugs": {
+    "url": "https://github.com/Crokily/pi-agy/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "gemini",
+    "agy",
+    "acp",
+    "provider",
+    "antigravity",
+    "google",
+    "pots"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "src",
+    "bin",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "check": "tsc --noEmit",
     "test": "vitest run"
@@ -17,8 +51,12 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "peerDependenciesMeta": {
-    "@earendil-works/pi-ai": { "optional": true },
-    "@earendil-works/pi-coding-agent": { "optional": true }
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.0",

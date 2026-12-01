@@ -62,7 +62,9 @@ export class Bridge {
         resolve();
       });
     });
+    // Neither the server nor AGY's kept-alive connections keep the host process alive: a turn in flight does (AgyProcess).
     this.#server.unref();
+    this.#server.on("connection", (socket) => socket.unref());
   }
 
   /** The hook endpoint, for the environment of agy's hook commands. */

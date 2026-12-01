@@ -1,23 +1,59 @@
 # pi-agy
 
-The models of a Google AI Pro or Ultra subscription (Gemini 4 Neon, Carbon, Hydrogen, the Orchestrators, and the Claude models Antigravity gives the account) in [pi](https://github.com/earendil-works/pi) and [Pots](https://github.com/Crokily/pi-durable-bot), through Google's own Antigravity CLI (`agy`).
+The models of a Google AI Pro or Ultra subscription (Gemini 4 Neon, Carbon and Hydrogen, the Orchestrators, and the Claude models Antigravity gives the account) for [Pots](https://github.com/Crokily/pi-durable-bot) and other hosts built on [pi](https://github.com/earendil-works/pi), through Google's own Antigravity CLI (`agy`).
 
-pi-agy does what [Antigravity's terms](https://antigravity.google/terms) allow: it runs the unmodified CLI as the user installed it, talks to it over the Agent Client Protocol as a third-party interface (`agy acp`), and gives it the host's tools as an MCP server. It never reads Antigravity's sign-in, and it never turns on AI credits.
+pi-agy is not made or endorsed by Google. Antigravity is Google's product.
+
+## Use it in Pots
+
+```sh
+pots login
+```
+
+Choose "Sign in with a subscription", then "Google AI Pro or Ultra: Gemini and more through Antigravity". It adds pi-agy, installs `agy` with Google's own install script when it is missing (it asks first), and signs in with Antigravity's own sign-in: a link, then the code the page shows, which also works over SSH. Then restart the gateway (`pots service restart`) and give a bot one of the account's models:
+
+```json
+{ "model": "agy/gemini-4-neon" }
+```
+
+`pots login --list` shows them all. The bot's thinking level picks the model's level (low, medium, high, xhigh).
+
+You need Node.js 24 or newer and a Google AI Pro or Ultra subscription. A host other than Pots loads pi-agy as the pi extension `npm:@pots/pi-agy`.
+
+### The pi CLI
+
+Today Google's backend refuses requests whose system prompt says that they run inside pi. The pi CLI's default system prompt says so, so with it every request fails with HTTP 429 (`RESOURCE_EXHAUSTED`), whatever quota the account has left. pi-agy therefore does not work with the pi CLI's default prompt.
+
+## How it reaches Gemini, and why this way
+
+Antigravity's terms (changed 2026-12-01) allow running the unmodified Antigravity harness through its supported interfaces: a third-party interface over the Agent Client Protocol (ACP), headless use, MCP servers, hooks and prompt extensions. They forbid using Antigravity's OAuth tokens in other software, using the harness as a raw model proxy for another agent loop, and sharing an account among several people. Breaking them can suspend the account's Antigravity access.
+
+- **Extensions that take Antigravity's sign-in token** and call Google's model endpoint directly, or that strip the harness to use it as a raw model, are what the terms forbid.
+- **pi-agy hands each run to Google's own agent** through `agy acp`, the CLI as the user installed it, with documented flags only. AGY runs the turn with its own harness: its system prompt and context (about 10,000 tokens of its own with every request, on top of the host's), its own tools for files, commands and web search, and its own safety checks. The host's prompt goes in as an appended system prompt, a supported prompt extension, and the host's other tools reach AGY over MCP. pi-agy never reads Antigravity's sign-in, and it never turns on AI credits.
+
+So the model works in the harness Google built for it, and a run costs a bit more time and context than a bare model call would.
+
+## pi-agy and pi-antigravity-acp-provider
+
+Both talk ACP to Google's harness. We measured both on the same Pots bot on Linux, with Gemini 4 Neon at thinking level xhigh, on 2026-12-01 (pi-antigravity-acp-provider 0.1.24):
+
+| | pi-agy | pi-antigravity-acp-provider |
+|---|---|---|
+| Read a file, run a command, react and reply: the reply after | 22–24 s | 57 s |
+| … the whole run | 28–31 s | 65 s |
+| The host's tool calls in AGY's own record | all completed | 27 of 27 cancelled: each tool call ends the AGY turn, and its result comes back as a new prompt |
+| The host's system prompt changes (for example AGENTS.md or memory) | same AGY session, nothing lost | new AGY session with only the last ~32,000 characters of the conversation |
+| The host rewrites the history (compaction, a new page) | new AGY session with the whole history | the last ~32,000 characters |
+| Memory | one `agy` process for every conversation of the host: 233–297 MB with a main agent and a child | about 450 MB per session |
+| Google's software | the `agy` CLI from Google's install script, the same one you use in a terminal | Google's ACP server, downloaded separately (~850 MB unpacked on Linux) |
 
 ## How it works
 
-- **AGY runs the agent loop.** One run of pi is one turn of AGY's own agent. When AGY calls one of the host's tools, the call waits; pi's model request ends with that tool call; pi runs the tool; the next request brings the result back to the waiting call, and the same AGY turn goes on. Messages that arrive meanwhile steer the turn.
+- **AGY runs the agent loop.** One run of the host is one turn of AGY's agent. When AGY calls one of the host's tools, the call waits; the host's model request ends with that tool call; the host runs the tool; its next request brings the result back to the waiting call, and the same AGY turn goes on. Messages that arrive meanwhile steer the turn.
 - **AGY's own tools for files and commands** (read_file, write_file, edit_file, run_command, search_web) replace the host's read, write, edit, bash, grep and find. The host's other tools (in Pots: send, react, call, task, screen, codemode) go to AGY over MCP, as `mcp_pi_<name>`. A host can turn AGY's own tools off for a conversation (`native: false`, below); its own tools then go over MCP too.
-- **One `agy acp` process** serves every conversation of the host process, each in an AGY session of its own. A conversation keeps its session across restarts (`session/resume`); a conversation that pi rewrites (compaction, a new page) gets a new one with pi's whole view of it.
-- **The host's system prompt** goes to AGY as an appended system prompt (`_meta.antigravity.systemPrompt.append`); changes during a conversation reach AGY as pi words them for models that take system messages mid-conversation.
+- **One `agy acp` process** serves every conversation of the host process, each in an AGY session of its own. A conversation keeps its session across restarts (`session/resume`); a conversation that the host rewrites gets a new one with the whole history.
 - **pi-agy's hooks** (`.agents/hooks.json` in the folder `agy acp` runs in, so they apply to its sessions only): AGY's own tools may not read or change the paths the host protects; AGY's subagents, workflows, schedules and swarms are off (setting `agyAgents`); the host's masking of known secrets applies to the output of AGY's commands and file reads.
 - **The host's command environment** reaches AGY's commands through `BASH_ENV`, per session.
-
-## Use it
-
-In Pots: `pots login` → "Sign in with a subscription" → "Google AI Pro or Ultra: Gemini and more through Antigravity". It adds pi-agy, installs `agy` with Google's own script when it is missing, and signs in with Antigravity's own sign-in. Then `pots service restart`, and a bot uses `"model": "agy/gemini-4-neon"`.
-
-In pi: `pi -e npm:pi-agy`, then `/login agy`.
 
 ### Tool environment (for hosts)
 
@@ -35,11 +71,12 @@ Optional, in `~/.pi/agent/pi-agy/settings.json` (or `$PI_AGY_HOME/settings.json`
 
 ## What to know
 
-- **Speed.** Each request runs as a turn of Google's agent. AGY adds its own steps, such as a closing summary after the last tool call, and checks every call of a host tool with its own safety monitor (about 1 to 1.5 seconds, more when the call looks risky).
+- **AI credits stay off.** When the subscription's quota runs out, Antigravity can spend paid AI credits if they are on. They are off by default; keep them off (in `agy`, `/config` → Use AI Credits). pi-agy does not run while they are on.
+- **Quota.** `/usage` in `agy` shows what is left of the account's 5-hour and weekly limits.
+- **Data.** Google receives what the agent sees, under Antigravity's terms. In `agy`, `/config` → Enable Telemetry decides whether Google may also use it to improve its products.
+- **Speed.** AGY adds its own steps, such as a closing summary after the last tool call, and checks each call of a host tool with its own safety monitor (about 1 to 1.5 seconds, more when the call looks risky).
 - **Long host tools.** AGY gives up on a tool call after 3 minutes. pi-agy tells AGY at 150 seconds that the tool still runs, and the result comes to AGY later as a message.
-- **Quota.** All conversations, and the person's own use of Antigravity, share the account's quota. `/usage` in `agy` shows it.
-- **Data.** Google receives what the agent sees, under Antigravity's terms.
-- **Not the host's tools.** AGY's own commands do not run under the host's own command machinery (in Pots, a systemd scope per command), and the host sees them only as records: in pi's trace and as notes in the answer.
+- **Not the host's tools.** AGY's own commands do not run under the host's own command machinery (in Pots, a systemd scope per command), and the host sees them only as records: in its trace and as notes in the answer.
 
 ## Develop
 
@@ -48,5 +85,7 @@ npm install
 npm run check
 npm test   # with a scripted stand-in for agy acp, no account needed
 ```
+
+Releases: add the version's section to CHANGELOG.md, `npm version <x.y.z>`, then push the commit and the tag. The tag starts `.github/workflows/release.yml`, which publishes to npm with trusted publishing.
 
 MIT license.

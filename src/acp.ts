@@ -9,6 +9,9 @@ import { delimiter, join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream } from "@agentclientprotocol/sdk";
 
+/** pi-agy's own version, as AGY's client info. */
+const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+
 /** What a session/update notification carries, as far as pi-agy reads it. */
 export interface SessionUpdate {
   sessionUpdate: string;
@@ -152,11 +155,14 @@ export class AgyProcess {
   readonly #agent: { request: <R>(method: string, params?: unknown) => Promise<R>; notify: (method: string, params?: unknown) => Promise<void> };
   readonly #handlers: AgyHandlers;
   #exited: string | undefined;
+  /** Requests in flight. Only they keep the host process alive: an idle agy acp does not keep `pi -p` from exiting. */
+  #inFlight = 0;
   readonly ready: Promise<{ version: string; appendSystemPrompt: boolean; resume: boolean; close: boolean }>;
 
   constructor(options: AgyProcessOptions) {
     this.#handlers = options.handlers;
     this.#child = spawn(options.command, ["acp", "--disable-telemetry", ...(options.args ?? [])], { cwd: options.home, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    this.#hold(false);
     let stderr = "";
     this.#child.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-4_000);
@@ -215,7 +221,7 @@ export class AgyProcess {
     }>("initialize", {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: "pi-agy", title: "pi-agy (pi and Pots)", version: "0.1.0" },
+      clientInfo: { name: "pi-agy", title: "pi-agy (pi and Pots)", version: VERSION },
     });
     const capabilities = result.agentCapabilities ?? {};
     return {
@@ -229,11 +235,22 @@ export class AgyProcess {
   /** A request to AGY; its JSON-RPC errors come back as AgyError with their code. */
   async request<R>(method: string, params?: unknown): Promise<R> {
     if (this.#exited !== undefined) throw new AgyError(this.#exited);
+    if (this.#inFlight++ === 0) this.#hold(true);
     try {
       return await this.#agent.request<R>(method, params);
     } catch (error) {
       const code = (error as { code?: unknown }).code;
       throw new AgyError(this.#exited ?? (error instanceof Error ? error.message : String(error)), typeof code === "number" ? code : undefined);
+    } finally {
+      if (--this.#inFlight === 0) this.#hold(false);
+    }
+  }
+
+  /** Whether the agy process and its pipes keep the host process alive. */
+  #hold(on: boolean): void {
+    for (const handle of [this.#child, this.#child.stdin, this.#child.stdout, this.#child.stderr] as unknown as ({ ref?: () => void; unref?: () => void } | null)[]) {
+      if (on) handle?.ref?.();
+      else handle?.unref?.();
     }
   }
 
