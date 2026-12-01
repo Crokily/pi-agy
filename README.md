@@ -1,8 +1,17 @@
 # pi-agy
 
-The models of a Google AI Pro or Ultra subscription (Gemini 4 Neon, Carbon and Hydrogen, the Orchestrators, and the Claude models Antigravity gives the account) for [Pots](https://github.com/Crokily/pi-durable-bot) and other hosts built on [pi](https://github.com/earendil-works/pi), through Google's own Antigravity CLI (`agy`).
+Run your [Pots](https://github.com/Crokily/pi-durable-bot) bots on the Google AI Pro or Ultra plan you already pay for: Gemini 4 Neon, Carbon and Hydrogen, the Orchestrators, and the Claude models Antigravity gives the account. No API key and no separate bill.
+
+pi-agy hands each run to Google's own Antigravity CLI (`agy`), the way Antigravity's terms allow. It is a [pi](https://github.com/earendil-works/pi) extension, for Pots and other hosts built on pi (see [The pi CLI](#the-pi-cli)).
 
 pi-agy is not made or endorsed by Google. Antigravity is Google's product.
+
+## Why pi-agy
+
+- **Within Antigravity's terms.** It runs Google's agent as you installed it, through `agy acp`, and never reads Antigravity's sign-in token.
+- **Faster.** Read a file, run a command, react and reply: the reply comes after 22–24 s, against 57 s with pi-antigravity-acp-provider.
+- **Lighter.** One `agy` process serves every conversation of the host, 233–297 MB with a main agent and a child, against about 450 MB per session.
+- **What it costs.** Google's agent brings its own prompt and checks each tool call, so a run takes a little more time and context than a bare model call. [Details below.](#how-it-reaches-gemini-and-why-this-way)
 
 ## Use it in Pots
 
