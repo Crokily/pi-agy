@@ -167,6 +167,18 @@ describe("pi-agy's hooks", () => {
     expect(other.decision).toBe("auto_approve");
     const agent = await hook(agy, { hookEventName: "PreToolUse", conversationId: sessionId, toolCall: { name: "invoke_subagent", args: {} } });
     expect(agent.decision).toBe("deny");
+    const question = await hook(agy, { hookEventName: "PreToolUse", conversationId: sessionId, toolCall: { name: "ask_question", args: {} } });
+    expect(question.decision).toBe("deny");
+  });
+
+  it("gives a conversation the host's own tools, and denies AGY's, when the host says native: false", async () => {
+    const agy = runtime();
+    const withBash: Message = { role: "system", content: "You are a test bot.", toolsAdded: [send, { ...send, name: "bash" }], timestamp: 1 };
+    await answer(agy, [withBash, user("say hi")], { toolEnvironment: { conversation: "9", native: false } });
+    const sessionId = events().find((entry) => entry.method === "session/prompt")?.params?.sessionId;
+    const command = await hook(agy, { hookEventName: "PreToolUse", conversationId: sessionId, toolCall: { name: "run_command", args: { CommandLine: "ls" } } });
+    expect(command.decision).toBe("deny");
+    expect(command.reason).toContain("mcp_pi_bash");
   });
 
   it("masks known secrets in the output of AGY's commands", async () => {

@@ -305,7 +305,6 @@ export class AgyRuntime {
           command,
           home,
           env,
-          ...(process.env.PI_AGY_ARGS ? { args: process.env.PI_AGY_ARGS.split(" ") } : {}),
           log: this.log,
           handlers: {
             update: (sessionId, update) => this.#update(sessionId, update),
@@ -341,7 +340,7 @@ export class AgyRuntime {
     const hookScript = fileURLToPath(new URL("../bin/hook.mjs", import.meta.url));
     const command = `${shellQuote(process.execPath)} ${shellQuote(hookScript)} ${shellQuote(home)}`;
     const handler = [{ type: "command", command, timeout: 10 }];
-    const pre = ["read_file", "write_file", "edit_file", "run_command", `mcp_${SERVER}_.*`, ...AGY_AGENT_TOOLS].join("|");
+    const pre = ["read_file", "write_file", "edit_file", "run_command", "ask_question", `mcp_${SERVER}_.*`, ...AGY_AGENT_TOOLS].join("|");
     writeFileSync(
       join(home, ".agents", "hooks.json"),
       `${JSON.stringify({ "pi-agy": { PreToolUse: [{ matcher: pre, hooks: handler }], PostToolUse: [{ matcher: "run_command|manage_task|read_file", hooks: handler }] } }, null, 2)}\n`,
@@ -791,6 +790,8 @@ export class AgyRuntime {
     const binding = typeof input.conversationId === "string" ? this.#byAgyId.get(input.conversationId) : undefined;
     const env = binding?.env;
     if (event === "PreToolUse") {
+      // No one sits at an ACP form here: a question for a person goes through the host's own channels.
+      if (name === "ask_question") return { decision: "deny", reason: "No one can answer ask_question here. Ask people with the host's tools, such as mcp_pi_send, and end your turn; their answer comes as a new message." };
       if (AGY_AGENT_TOOLS.includes(name) && this.#settings.agyAgents !== true) {
         return {
           decision: "deny",
