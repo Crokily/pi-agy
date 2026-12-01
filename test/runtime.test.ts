@@ -1,0 +1,213 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { AssistantMessage, Message, TranscriptContext } from "@earendil-works/pi-ai";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { creditsProblem } from "../src/acp.ts";
+import { FALLBACK, parseModels, toPiModel } from "../src/models.ts";
+import { AgyRuntime } from "../src/runtime.ts";
+import { chain, escapeSlash, startsWith } from "../src/transcript.ts";
+
+const fake = fileURLToPath(new URL("./fake-agy.mjs", import.meta.url));
+chmodSync(fake, 0o755);
+const model = { ...toPiModel({ id: "fake-model", name: "Fake", levels: ["low", "high"] }) };
+const send = { name: "send", description: "Say something.", parameters: { type: "object", properties: { to: { type: "string" }, text: { type: "string" } } } };
+const system = (): Message => ({ role: "system", content: "You are a test bot.", toolsAdded: [send], timestamp: 1 });
+const user = (text: string): Message => ({ role: "user", content: text, timestamp: Date.now() });
+
+let home: string;
+let logFile: string;
+let runtimes: AgyRuntime[] = [];
+
+function runtime(): AgyRuntime {
+  const created = new AgyRuntime(() => {});
+  runtimes.push(created);
+  return created;
+}
+
+function events(): { method?: string; params?: { prompt?: { text?: string }[]; sessionId?: string }; toolResult?: string }[] {
+  if (!existsSync(logFile)) return [];
+  return readFileSync(logFile, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+async function answer(agy: AgyRuntime, messages: Message[], options: Record<string, unknown> = {}): Promise<AssistantMessage> {
+  const stream = agy.stream(model, { messages } as unknown as TranscriptContext, { sessionId: "s1", reasoning: "high", ...options });
+  return stream.result();
+}
+
+function resultFor(message: AssistantMessage, text: string): Message[] {
+  return message.content.flatMap((part) =>
+    part.type === "toolCall" ? [{ role: "toolResult", toolCallId: part.id, toolName: part.name, content: [{ type: "text", text }], isError: false, timestamp: Date.now() } as Message] : [],
+  );
+}
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "pi-agy-test-"));
+  logFile = join(home, "agy.log");
+  process.env.PI_AGY_HOME = home;
+  process.env.FAKE_AGY_LOG = logFile;
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ command: fake }));
+});
+
+afterEach(() => {
+  for (const each of runtimes) each.cleanup();
+  runtimes = [];
+});
+
+describe("one AGY turn for one run of pi", () => {
+  it("parks a host tool call, and the end of pi's request does not cancel the turn", async () => {
+    const agy = runtime();
+    const messages = [system(), user('call send {"to":"x","text":"hi"}\nsay done')];
+    const controller = new AbortController();
+    const first = await answer(agy, messages, { signal: controller.signal });
+    expect(first.stopReason).toBe("toolUse");
+    expect(first.content.find((part) => part.type === "toolCall")).toMatchObject({ name: "send", arguments: { to: "x", text: "hi" } });
+    // pi-durable ends every request's signal once the request is done.
+    controller.abort(new Error("Task 4 invocation has ended"));
+    await new Promise((done) => setTimeout(done, 100));
+    messages.push(first, ...resultFor(first, "sent: m1"));
+    const second = await answer(agy, messages);
+    expect(second.stopReason).toBe("stop");
+    expect(second.content).toContainEqual(expect.objectContaining({ type: "text", text: "done" }));
+    const log = events();
+    expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
+    expect(log.some((entry) => entry.method === "session/cancel")).toBe(false);
+    expect(log.some((entry) => entry.toolResult === "send")).toBe(true);
+  });
+
+  it("cancels AGY's turn when pi aborts a request that still runs", async () => {
+    const agy = runtime();
+    const controller = new AbortController();
+    const pending = answer(agy, [system(), user("sleep 3000\nsay late")], { signal: controller.signal });
+    setTimeout(() => controller.abort(), 1500);
+    const message = await pending;
+    expect(message.stopReason).toBe("aborted");
+    expect(events().some((entry) => entry.method === "session/cancel")).toBe(true);
+  });
+
+  it("steers the turn with new messages before the waiting call gets its result", async () => {
+    const agy = runtime();
+    const messages = [system(), user('call send {"to":"x","text":"one"}\nsay first')];
+    const first = await answer(agy, messages);
+    messages.push(first, ...resultFor(first, "sent"), user("say steered"));
+    const second = await answer(agy, messages);
+    expect(second.stopReason).toBe("stop");
+    const log = events();
+    const prompts = log.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.method === "session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]!.entry.params?.prompt?.[0]?.text).toBe("say steered");
+    const result = log.findIndex((entry) => entry.toolResult === "send");
+    expect(prompts[1]!.index).toBeLessThan(result);
+  });
+});
+
+describe("sessions", () => {
+  it("resumes the AGY session after a restart, and sends only what AGY has not seen", async () => {
+    const messages = [system(), user("say one")];
+    const first = await answer(runtime(), messages);
+    expect(first.stopReason).toBe("stop");
+    for (const each of runtimes) each.cleanup();
+    messages.push(first, user("say two"));
+    const second = await answer(runtime(), messages);
+    expect(second.stopReason).toBe("stop");
+    const log = events();
+    expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+    const resume = log.find((entry) => entry.method === "session/resume");
+    expect(resume?.params?.sessionId).toBe("fake-1");
+    expect(log.filter((entry) => entry.method === "session/prompt").at(-1)?.params?.prompt?.map((block) => block.text)).toEqual(["say two"]);
+  });
+
+  it("gives a rewritten conversation a new session with the whole history", async () => {
+    const agy = runtime();
+    const messages = [system(), user("say one")];
+    const first = await answer(agy, messages);
+    const rewritten = [system(), user("say one, rewritten"), first, user("say two")];
+    const second = await answer(agy, rewritten);
+    expect(second.stopReason).toBe("stop");
+    const log = events();
+    expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(2);
+    const prompt = log.filter((entry) => entry.method === "session/prompt").at(-1)?.params?.prompt ?? [];
+    expect(prompt[0]?.text).toContain("<conversation_history>");
+    expect(prompt[0]?.text).toContain("say one, rewritten");
+    expect(prompt.at(-1)?.text).toBe("say two");
+  });
+
+  it("keeps a fork of the same session ID apart from the conversation it came from", async () => {
+    const agy = runtime();
+    const messages = [system(), user("say one")];
+    await answer(agy, messages, { toolEnvironment: { conversation: "1" } });
+    await answer(agy, [...messages, user("say fork")], { toolEnvironment: { conversation: "7" } });
+    expect(events().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+  });
+});
+
+describe("pi-agy's hooks", () => {
+  async function hook(agy: AgyRuntime, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const { url, token } = JSON.parse(readFileSync(join(home, "home", "hook.json"), "utf8"));
+    const response = await fetch(url, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(input) });
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  it("denies AGY's own tools what the host protects, and its agents unless they are on", async () => {
+    const agy = runtime();
+    const secrets = join(home, "secrets");
+    mkdirSync(secrets);
+    await answer(agy, [system(), user("say hi")], { toolEnvironment: { conversation: "1", protect: [secrets] } });
+    const sessionId = events().find((entry) => entry.method === "session/prompt")?.params?.sessionId;
+    const read = await hook(agy, { hookEventName: "PreToolUse", conversationId: sessionId, toolCall: { name: "read_file", args: { Path: join(secrets, "a.env") } } });
+    expect(read.decision).toBe("deny");
+    const command = await hook(agy, { hookEventName: "PreToolUse", conversationId: sessionId, toolCall: { name: "run_command", args: { CommandLine: `cat ${secrets}/a.env` } } });
+    expect(command.decision).toBe("deny");
+    const other = await hook(agy, { hookEventName: "PreToolUse", conversationId: sessionId, toolCall: { name: "read_file", args: { Path: join(home, "settings.json") } } });
+    expect(other.decision).toBe("auto_approve");
+    const agent = await hook(agy, { hookEventName: "PreToolUse", conversationId: sessionId, toolCall: { name: "invoke_subagent", args: {} } });
+    expect(agent.decision).toBe("deny");
+  });
+
+  it("masks known secrets in the output of AGY's commands", async () => {
+    const agy = runtime();
+    await answer(agy, [system(), user("say hi")], { toolEnvironment: { conversation: "1", mask: (text: string) => text.replaceAll("hunter2-secret", "[secret]") } });
+    const sessionId = events().find((entry) => entry.method === "session/prompt")?.params?.sessionId;
+    const artifacts = join(home, "brain");
+    mkdirSync(join(artifacts, ".system_generated", "steps", "3"), { recursive: true });
+    writeFileSync(join(artifacts, ".system_generated", "steps", "3", "output.txt"), "Command output:\nhunter2-secret\n");
+    const masked = await hook(agy, { hookEventName: "PostToolUse", conversationId: sessionId, stepIdx: 3, artifactDirectoryPath: artifacts, toolCall: { name: "run_command", args: {} } });
+    expect(masked.overwriteResult).toBe("Command output:\n[secret]\n");
+    writeFileSync(join(artifacts, ".system_generated", "steps", "3", "output.txt"), "nothing secret\n");
+    expect(await hook(agy, { hookEventName: "PostToolUse", conversationId: sessionId, stepIdx: 3, artifactDirectoryPath: artifacts, toolCall: { name: "run_command", args: {} } })).toEqual({});
+  });
+});
+
+describe("small parts", () => {
+  it("refuses to run with AI credits on", () => {
+    const file = join(home, "agy-settings.json");
+    writeFileSync(file, JSON.stringify({ useG1Credits: true }));
+    expect(creditsProblem(file)).toMatch(/AI credits are on/);
+    writeFileSync(file, JSON.stringify({ useG1Credits: false }));
+    expect(creditsProblem(file)).toBeUndefined();
+    expect(creditsProblem(join(home, "missing.json"))).toBeUndefined();
+  });
+
+  it("reads AGY's model list as one model per AGY model, with its thinking levels", () => {
+    const models = parseModels("gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\ngemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\n");
+    expect(models).toEqual([
+      { id: "gemini-4-neon", name: "Gemini 4 Neon", levels: ["low", "high", "xhigh"] },
+      { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", levels: [] },
+    ]);
+    const neon = toPiModel(FALLBACK[0]!);
+    expect(neon.thinkingLevelMap).toMatchObject({ off: null, minimal: null, low: "low", xhigh: "xhigh", max: null });
+  });
+
+  it("knows the start of a conversation AGY has seen", () => {
+    const messages = [system(), user("a"), user("b")];
+    const hashes = chain(messages);
+    expect(startsWith(messages, 2, hashes[1]!)).toBe(true);
+    expect(startsWith([system(), user("x"), user("b")], 2, hashes[1]!)).toBe(false);
+    expect(escapeSlash("/usage")).toBe("\u200b/usage");
+  });
+});
