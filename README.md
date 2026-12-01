@@ -31,7 +31,7 @@ You need Node.js 24 or newer and a Google AI Pro or Ultra subscription. A host o
 
 ### The pi CLI
 
-Today Google's backend refuses requests whose system prompt says that they run inside pi. The pi CLI's default system prompt says so, so with it every request fails with HTTP 429 (`RESOURCE_EXHAUSTED`), whatever quota the account has left. pi-agy therefore does not work with the pi CLI's default prompt.
+Today Google's backend refuses requests whose system prompt says that they run inside pi. The pi CLI's default system prompt says so, so with it every request fails with HTTP 429 (`RESOURCE_EXHAUSTED`), whatever quota the account has left, and pi-agy stops it after about a minute with an error. pi-agy therefore does not work with the pi CLI's default prompt.
 
 ## How it reaches Gemini, and why this way
 
@@ -82,6 +82,7 @@ Optional, in `~/.pi/agent/pi-agy/settings.json` (or `$PI_AGY_HOME/settings.json`
 
 - **AI credits stay off.** When the subscription's quota runs out, Antigravity can spend paid AI credits if they are on. They are off by default; keep them off (in `agy`, `/config` → Use AI Credits). pi-agy does not run while they are on.
 - **Quota.** `/usage` in `agy` shows what is left of the account's 5-hour and weekly limits.
+- **HTTP 429.** Google answers 429 (`RESOURCE_EXHAUSTED`) when the quota is used up, and also when its backend refuses a request, as it does for some system prompts. `agy` retries a 429 for many minutes and says so only in its log. When it keeps getting 429 for about a minute, pi-agy stops the turn with an error that says so, and the host does not retry it. pi-agy names agy's log for this (`--log-file`): it is in agy's own log folder, `~/.gemini/antigravity-cli/log/acp-server-<time>-pi-agy-<pid>.log`.
 - **Data.** Google receives what the agent sees, under Antigravity's terms. In `agy`, `/config` → Enable Telemetry decides whether Google may also use it to improve its products.
 - **Speed.** AGY adds its own steps, such as a closing summary after the last tool call, and checks each call of a host tool with its own safety monitor (about 1 to 1.5 seconds, more when the call looks risky).
 - **Long host tools.** AGY gives up on a tool call after 3 minutes. pi-agy tells AGY at 150 seconds that the tool still runs, and the result comes to AGY later as a message.

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AssistantMessage, Message, TranscriptContext } from "@earendil-works/pi-ai";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { creditsProblem } from "../src/acp.ts";
 import { FALLBACK, parseModels, toPiModel } from "../src/models.ts";
@@ -19,9 +20,10 @@ const user = (text: string): Message => ({ role: "user", content: text, timestam
 let home: string;
 let logFile: string;
 let runtimes: AgyRuntime[] = [];
+const realHome = process.env.HOME;
 
-function runtime(): AgyRuntime {
-  const created = new AgyRuntime(() => {});
+function runtime(options: { limit429Ms?: number } = {}): AgyRuntime {
+  const created = new AgyRuntime({ log: () => {}, ...options });
   runtimes.push(created);
   return created;
 }
@@ -51,12 +53,16 @@ beforeEach(() => {
   logFile = join(home, "agy.log");
   process.env.PI_AGY_HOME = home;
   process.env.FAKE_AGY_LOG = logFile;
+  // agy's own folder (its settings, its log) in the test's folder.
+  process.env.HOME = home;
+  delete process.env.FAKE_AGY_NO_LOG_FILE;
   writeFileSync(join(home, "settings.json"), JSON.stringify({ command: fake }));
 });
 
 afterEach(() => {
   for (const each of runtimes) each.cleanup();
   runtimes = [];
+  process.env.HOME = realHome;
 });
 
 describe("one AGY turn for one run of pi", () => {
@@ -178,6 +184,48 @@ describe("sessions", () => {
     await answer(agy, messages, { toolEnvironment: { conversation: "1" } });
     await answer(agy, [...messages, user("say fork")], { toolEnvironment: { conversation: "7" } });
     expect(events().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+  });
+});
+
+describe("Google's HTTP 429", () => {
+  it("stops a turn whose model request agy keeps retrying on HTTP 429, with an error pi does not retry", async () => {
+    const agy = runtime({ limit429Ms: 1_000 });
+    const message = await answer(agy, [system(), user("fail429 40 200\nsay late")]);
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toMatch(/HTTP 429/);
+    expect(message.errorMessage).toMatch(/quota is used up.*refused this request/);
+    expect(isRetryableAssistantError(message)).toBe(false);
+    expect(message.content).not.toContainEqual(expect.objectContaining({ type: "text", text: "late" }));
+    expect(events().some((entry) => entry.method === "session/cancel")).toBe(true);
+    // agy's log is in agy's own log folder, where the error says.
+    const logs = readdirSync(join(home, ".gemini", "antigravity-cli", "log"));
+    expect(logs).toHaveLength(1);
+    expect(message.errorMessage).toContain(logs[0]);
+  });
+
+  it("lets a turn be when agy's retries end in an answer", async () => {
+    const agy = runtime({ limit429Ms: 1_000 });
+    const message = await answer(agy, [system(), user("fail429 3 200\nsay fine")]);
+    expect(message.stopReason).toBe("stop");
+    expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "fine" }));
+  });
+
+  it("stops the turn whose request gets the 429s, not another turn that waits for the model meanwhile", async () => {
+    const agy = runtime({ limit429Ms: 1_000 });
+    const quiet = answer(agy, [system(), user("sleep 2500\nsay done")], { sessionId: "quiet" });
+    await new Promise((done) => setTimeout(done, 300));
+    const refused = await answer(agy, [system(), user("fail429 40 200\nsay late")], { sessionId: "refused" });
+    expect(refused.stopReason).toBe("error");
+    const other = await quiet;
+    expect(other.stopReason).toBe("stop");
+    expect(other.content).toContainEqual(expect.objectContaining({ type: "text", text: "done" }));
+  });
+
+  it("runs an agy without --log-file as before", async () => {
+    process.env.FAKE_AGY_NO_LOG_FILE = "1";
+    const message = await answer(runtime({ limit429Ms: 1_000 }), [system(), user("say hi")]);
+    expect(message.stopReason).toBe("stop");
+    expect(existsSync(join(home, ".gemini", "antigravity-cli", "log"))).toBe(false);
   });
 });
 

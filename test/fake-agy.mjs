@@ -5,9 +5,30 @@
 //   say <text>                send a message chunk
 //   native <name>             report one of AGY's own tool calls
 //   sleep <ms>
+//   fail429 <count> <ms>      fail the model request with HTTP 429 <count> times, <ms> apart, as agy's log says (--log-file)
 // Every request and notification it gets is appended to $FAKE_AGY_LOG as a JSON line.
+// FAKE_AGY_NO_LOG_FILE=1: an agy without --log-file.
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+
+const noLogFile = Boolean(process.env.FAKE_AGY_NO_LOG_FILE);
+if (process.argv.includes("--help")) {
+  console.log(`Usage: agy acp [flags]\n\nFlags:\n  --disable-telemetry   If true, disable telemetry\n${noLogFile ? "" : "  --log-file            Override ACP log file path\n"}`);
+  process.exit(0);
+}
+const logFlag = process.argv.indexOf("--log-file");
+if (logFlag >= 0 && noLogFile) {
+  console.error("Error: flags provided but not defined: -log-file");
+  process.exit(1);
+}
+const agyLog = logFlag >= 0 ? process.argv[logFlag + 1] : undefined;
+const glog = (thread, text) => {
+  if (!agyLog) return;
+  const now = new Date();
+  const two = (value) => String(value).padStart(2, "0");
+  appendFileSync(agyLog, `I${two(now.getMonth() + 1)}${two(now.getDate())} ${now.toTimeString().slice(0, 8)}.000000     ${thread} run.go:308] ${text}\n`);
+};
+glog(1, "fake agy acp started");
 
 const log = (entry) => process.env.FAKE_AGY_LOG && appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify(entry)}\n`);
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -47,6 +68,13 @@ async function run(session, prompt, turn) {
     const [verb, ...rest] = line.trim().split(" ");
     if (verb === "say") update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: rest.join(" ") } });
     else if (verb === "sleep") await new Promise((done) => setTimeout(done, Number(rest[0])));
+    else if (verb === "fail429") {
+      const thread = 100 + Math.floor(Math.random() * 900);
+      for (let attempt = 1; attempt <= Number(rest[0]) && !turn.cancelled; attempt++) {
+        glog(thread, `Run: attempt ${attempt} failed (transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).), retrying in ${rest[1]}ms`);
+        await new Promise((done) => setTimeout(done, Number(rest[1])));
+      }
+    }
     else if (verb === "native") {
       update(session.id, { sessionUpdate: "tool_call", toolCallId: `n${Math.random()}`, name: rest[0], title: rest[0], status: "in_progress", rawInput: { x: 1 } });
     } else if (verb === "call") {

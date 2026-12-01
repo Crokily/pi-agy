@@ -22,7 +22,19 @@ import {
   type ToolResultMessage,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { AgyError, AgyProcess, type ConfigOption, creditsProblem, findAgy, type PromptResponse, type SessionInfo, type SessionUpdate } from "./acp.ts";
+import {
+  AgyError,
+  agyLogFile,
+  AgyProcess,
+  type ConfigOption,
+  creditsProblem,
+  type FailedAttempt,
+  findAgy,
+  offersLogFile,
+  type PromptResponse,
+  type SessionInfo,
+  type SessionUpdate,
+} from "./acp.ts";
 import { Bridge, type McpResult, type McpTool } from "./bridge.ts";
 import { SliceWriter } from "./slice.ts";
 import { AGY_AGENT_TOOLS, NATIVE_TOOLS, readSettings, type Settings, stateDir } from "./settings.ts";
@@ -72,6 +84,14 @@ const NOTE_OUTPUT = 400;
 /** AGY's notice, instead of an error, when the subscription's quota is used up. */
 const QUOTA_NOTICE = /^\s*Usage Limit Reached\s*\n+\s*You have reached your current quota/;
 const QUOTA_ERROR = /exhausted your quota|reached your current quota|Usage Limit Reached/i;
+/**
+ * How long agy may keep getting HTTP 429 for a model request before pi-agy stops the turn. agy retries a 429 for many
+ * minutes and tells no one but its log; Google answers 429 when the quota is used up, and also when it refuses a request.
+ */
+const LIMIT_429_MS = 60_000;
+const HTTP_429 = /\b429\b|RESOURCE_EXHAUSTED|ResourceExhausted/;
+/** What AGY sends while its model works: news of a turn. */
+const NEWS = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"]);
 
 type TurnEvent =
   | { kind: "text"; text: string }
@@ -155,7 +175,20 @@ class Turn {
   consuming = false;
   /** When a request of pi last read this turn. */
   touched = Date.now();
+  /** When AGY's model last showed that it works on this turn: its output, its tool calls, a result it got. */
+  heard = Date.now();
+  /** Why pi-agy stopped the turn: its end is this error. */
+  failure: Error | undefined;
   readonly natives = new Map<string, NativeCall>();
+}
+
+/** The failed attempts of one model request that agy retries, as its log tells. */
+interface Retries {
+  first: number;
+  last: number;
+  attempts: number;
+  error: string;
+  stopped: boolean;
 }
 
 /** What pi-agy keeps of a conversation across restarts. */
@@ -351,6 +384,8 @@ export interface RuntimeOptions {
   log?: (message: string) => void;
   /** For tests: how long a host tool call parks before AGY hears that it still runs. */
   parkLimitMs?: number;
+  /** For tests: how long agy may keep getting HTTP 429 before the turn stops. */
+  limit429Ms?: number;
 }
 
 export class AgyRuntime {
@@ -368,13 +403,17 @@ export class AgyRuntime {
   readonly #byAgyId = new Map<string, Binding>();
   #starting: Promise<AgyProcess> | undefined;
   #sweeper: NodeJS.Timeout | undefined;
+  /** The model requests that agy retries now, by their thread in its log. */
+  readonly #retries = new Map<string, Retries>();
   readonly #parkLimitMs: number;
+  readonly #limit429Ms: number;
   readonly log: (message: string) => void;
 
   constructor(options: RuntimeOptions | ((message: string) => void) = {}) {
     const resolved = typeof options === "function" ? { log: options } : options;
     this.log = resolved.log ?? ((message) => process.env.PI_AGY_DEBUG && console.error(`[pi-agy] ${message}`));
     this.#parkLimitMs = resolved.parkLimitMs ?? PARK_LIMIT_MS;
+    this.#limit429Ms = resolved.limit429Ms ?? LIMIT_429_MS;
   }
 
   /** The agy command, when agy is installed. */
@@ -423,16 +462,25 @@ export class AgyRuntime {
         delete env.PI_AGY_HOST_BASH_ENV;
         if (process.env.BASH_ENV) env.PI_AGY_HOST_BASH_ENV = process.env.BASH_ENV;
         this.#baseEnv = env;
+        // agy says only in its log that it retries a failed model request: pi-agy names the log, to read it.
+        let logFile: string | undefined;
+        try {
+          if (await offersLogFile(command)) logFile = agyLogFile();
+        } catch (error) {
+          this.log(`no log file for agy: ${(error as Error).message}`);
+        }
         const started = new AgyProcess({
           command,
           home,
           env,
+          ...(logFile ? { logFile } : {}),
           log: this.log,
           handlers: {
             update: (sessionId, update) => this.#update(sessionId, update),
             // pi-agy's own hook decides what AGY's tools may do; what still asks is allowed, as the host's own tools run.
             permission: () => "allow",
             exited: (exited, reason) => this.#exited(exited, reason),
+            failedAttempt: (agy, attempt) => this.#failedAttempt(agy, attempt),
           },
         });
         const ready = await started.ready;
@@ -440,7 +488,7 @@ export class AgyRuntime {
           started.kill();
           throw new AgyError(`agy ${ready.version} does not offer the system prompt extension pi-agy needs (_meta.antigravity.systemPrompt.append). Update agy.`);
         }
-        this.log(`agy acp ${ready.version} started, pid ${started.pid}`);
+        this.log(`agy acp ${ready.version} started, pid ${started.pid}${logFile ? `, log ${logFile}` : ""}`);
         this.#process = started;
         this.#sweeper ??= setInterval(() => this.#sweep(), 600_000).unref();
         return started;
@@ -510,7 +558,10 @@ export class AgyRuntime {
 
   #exited(exited: AgyProcess, reason: string): void {
     this.log(reason);
-    if (this.#process === exited) this.#process = undefined;
+    if (this.#process === exited) {
+      this.#process = undefined;
+      this.#retries.clear();
+    }
     for (const binding of this.#bindings.values()) {
       if (binding.process !== exited) continue;
       binding.process = undefined;
@@ -765,14 +816,64 @@ export class AgyRuntime {
       (response) => {
         if (seq !== turn.seq || turn.ended) return;
         turn.ended = true;
-        turn.events.push({ kind: "end", response });
+        turn.events.push(turn.failure ? { kind: "error", error: turn.failure } : { kind: "end", response });
       },
       (error: unknown) => {
         if (seq !== turn.seq || turn.ended) return;
         turn.ended = true;
-        turn.events.push({ kind: "error", error: turnError(error) });
+        turn.events.push({ kind: "error", error: turn.failure ?? turnError(error) });
       },
     );
+  }
+
+  /**
+   * agy's log: a model request failed, and agy tries it again. When it keeps getting HTTP 429 for LIMIT_429_MS, the turn
+   * that waits for that request stops with an error that pi does not retry, so the person hears of it.
+   */
+  #failedAttempt(agy: AgyProcess, { thread, attempt, error }: FailedAttempt): void {
+    if (agy !== this.#process || !HTTP_429.test(error)) return;
+    const now = Date.now();
+    for (const [key, each] of this.#retries) if (now - each.last > 10 * this.#limit429Ms) this.#retries.delete(key);
+    let retries = this.#retries.get(thread);
+    if (!retries || attempt <= retries.attempts) {
+      retries = { first: now, last: now, attempts: attempt, error, stopped: false };
+      this.#retries.set(thread, retries);
+    }
+    Object.assign(retries, { last: now, attempts: attempt, error });
+    if (retries.stopped || now - retries.first < this.#limit429Ms) return;
+    // The log does not name the session. The request is a turn's that waits for AGY's model and has heard nothing from it
+    // since the attempts began; a turn sends a request right after its last news, so of several, the one heard from last.
+    let stuck: { binding: Binding; turn: Turn } | undefined;
+    for (const binding of this.#bindings.values()) {
+      const turn = binding.turn;
+      if (!turn || turn.ended || turn.failure || binding.process !== agy || turn.parked.size > 0 || turn.natives.size > 0 || turn.heard > retries.first) continue;
+      if (!stuck || turn.heard > stuck.turn.heard) stuck = { binding, turn };
+    }
+    if (!stuck) return;
+    retries.stopped = true;
+    const seconds = Math.round((now - retries.first) / 1000);
+    // "quota exceeded" is how pi knows not to retry it: a retry would get the same answer.
+    const failure = new AgyError(
+      `Google answered HTTP 429 (RESOURCE_EXHAUSTED) to AGY's model requests for ${seconds} s (${retries.attempts} attempts), so pi-agy stopped the turn: quota exceeded, or request refused. ` +
+        `Either the Google AI subscription's quota is used up (/usage in agy shows it), or Google refused this request, as its backend does for some system prompts.` +
+        `${agy.logFile ? ` agy's log: ${agy.logFile}` : ""}`,
+    );
+    this.#stop(stuck.binding, agy, stuck.turn, failure);
+  }
+
+  /** End a turn with an error: AGY cancels it, and pi gets the error, not a cancel. */
+  #stop(binding: Binding, agy: AgyProcess, turn: Turn, failure: Error): void {
+    this.log(`${binding.key}: stop the AGY turn: ${failure.message}`);
+    turn.failure = failure;
+    void agy.notify("session/cancel", { sessionId: binding.agyId }).catch(() => {});
+    setTimeout(() => {
+      if (turn.ended) return;
+      // AGY did not end the turn: its session is closed, which ends the prompt, and the next request resumes it.
+      turn.ended = true;
+      turn.events.push({ kind: "error", error: failure });
+      void agy.request("session/close", { sessionId: binding.agyId }).catch(() => {});
+      if (binding.process === agy) binding.process = undefined;
+    }, CANCEL_WAIT_MS).unref();
   }
 
   async #cancel(binding: Binding, agy: AgyProcess, turn: Turn, why: string): Promise<void> {
@@ -785,7 +886,7 @@ export class AgyRuntime {
       if (!turn.ended) {
         // AGY did not end the turn: its session is closed, which ends the prompt, and the next request resumes it.
         turn.ended = true;
-        turn.events.push({ kind: "error", error: new AgyError(`The AGY turn did not end after a cancel (${why})`) });
+        turn.events.push({ kind: "error", error: turn.failure ?? new AgyError(`The AGY turn did not end after a cancel (${why})`) });
         await Promise.race([agy.request("session/close", { sessionId: binding.agyId }).catch(() => {}), new Promise((done) => setTimeout(done, CANCEL_WAIT_MS))]);
         binding.process = undefined;
       }
@@ -816,6 +917,8 @@ export class AgyRuntime {
         handed: false,
         answer: (result) => {
           clearTimeout(limit);
+          // AGY's model goes on with the result.
+          turn.heard = Date.now();
           resolve(result);
         },
       };
@@ -940,6 +1043,7 @@ export class AgyRuntime {
     }
     const turn = binding.turn;
     if (!turn || turn.ended) return;
+    if (NEWS.has(update.sessionUpdate)) turn.heard = Date.now();
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
         if (update.content?.type === "text" && update.content.text) turn.events.push({ kind: "text", text: update.content.text });

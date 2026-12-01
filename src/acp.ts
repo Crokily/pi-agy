@@ -2,11 +2,12 @@
 // it with Google's install script, unmodified: pi-agy starts it with documented flags only and talks ACP to it. The
 // sign-in is AGY's own; pi-agy never reads its tokens.
 
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { client, ndJsonStream } from "@agentclientprotocol/sdk";
 
 /** pi-agy's own version, as AGY's client info. */
@@ -63,11 +64,21 @@ export class AgyError extends Error {
   }
 }
 
+/** A model request that failed and that agy tries again, as its log tells: over ACP, agy says nothing of it. */
+export interface FailedAttempt {
+  /** The thread in agy's log: the attempts of one request share it. */
+  thread: string;
+  attempt: number;
+  /** agy's words, such as "transport error (ResourceExhausted, HTTP 429): …". */
+  error: string;
+}
+
 /** The handlers the runtime gives: updates of a session, and the permission AGY asks for a tool call. */
 export interface AgyHandlers {
   update(sessionId: string, update: SessionUpdate): void;
   permission(sessionId: string, toolCall: Record<string, unknown>): "allow" | "deny";
   exited(process: AgyProcess, reason: string): void;
+  failedAttempt?(process: AgyProcess, attempt: FailedAttempt): void;
 }
 
 /** Where the agy command is: settings, PATH, then where Google's install script puts it. */
@@ -88,6 +99,26 @@ export function findAgy(configured?: string): string | undefined {
 /** AGY's settings file, where its AI credits switch (useG1Credits) lives. */
 export function agySettingsPath(): string {
   return join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+}
+
+/**
+ * A new file for the log of an agy acp that pi-agy starts: in agy's own log folder, named as agy names its own, so it
+ * is where people look for it.
+ */
+export function agyLogFile(): string {
+  const dir = join(homedir(), ".gemini", "antigravity-cli", "log");
+  mkdirSync(dir, { recursive: true });
+  const now = new Date();
+  const two = (value: number) => String(value).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}_${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
+  return join(dir, `acp-server-${stamp}-pi-agy-${process.pid}.log`);
+}
+
+/** Whether this agy acp takes --log-file. */
+export function offersLogFile(command: string): Promise<boolean> {
+  return new Promise((done) => {
+    execFile(command, ["acp", "--help"], { timeout: 15_000, windowsHide: true }, (_error, stdout, stderr) => done(`${stdout}${stderr}`.includes("--log-file")));
+  });
 }
 
 /**
@@ -143,11 +174,17 @@ export interface AgyProcessOptions {
   env: NodeJS.ProcessEnv;
   /** More documented flags of agy acp. */
   args?: string[];
+  /** Where agy writes its log (--log-file); pi-agy reads it while requests run. */
+  logFile?: string;
   handlers: AgyHandlers;
   log: (message: string) => void;
 }
 
 const START_TIMEOUT_MS = 60_000;
+/** How often pi-agy reads what agy's log gained, while requests run. */
+const LOG_POLL_MS = 500;
+/** A line of agy's log on a failed attempt: I1202 08:14:07.806013     519 run.go:308] Run: attempt 1 failed (…), retrying in 4s */
+const FAILED_ATTEMPT = /^[IWEF]\d{4} [\d:.]+\s+(\d+) [^\]]*\] Run: attempt (\d+) failed \((.*)\), retrying in /;
 
 /** One running `agy acp`. Its sessions die with it; a new one resumes them. */
 export class AgyProcess {
@@ -157,11 +194,15 @@ export class AgyProcess {
   #exited: string | undefined;
   /** Requests in flight. Only they keep the host process alive: an idle agy acp does not keep `pi -p` from exiting. */
   #inFlight = 0;
+  /** agy's log, and how far pi-agy has read it. */
+  readonly #log: { file: string; offset: number; decoder: StringDecoder; rest: string; timer?: NodeJS.Timeout } | undefined;
   readonly ready: Promise<{ version: string; appendSystemPrompt: boolean; resume: boolean; close: boolean }>;
 
   constructor(options: AgyProcessOptions) {
     this.#handlers = options.handlers;
-    this.#child = spawn(options.command, ["acp", "--disable-telemetry", ...(options.args ?? [])], { cwd: options.home, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const logArgs = options.logFile ? ["--log-file", options.logFile] : [];
+    this.#log = options.logFile ? { file: options.logFile, offset: 0, decoder: new StringDecoder("utf8"), rest: "" } : undefined;
+    this.#child = spawn(options.command, ["acp", "--disable-telemetry", ...logArgs, ...(options.args ?? [])], { cwd: options.home, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     this.#hold(false);
     let stderr = "";
     this.#child.stderr?.on("data", (chunk: Buffer) => {
@@ -188,6 +229,7 @@ export class AgyProcess {
     const ended = (reason: string) => {
       if (this.#exited !== undefined) return;
       this.#exited = reason;
+      clearInterval(this.#log?.timer);
       connection.close(new AgyError(reason));
       this.#handlers.exited(this, reason);
     };
@@ -212,6 +254,10 @@ export class AgyProcess {
 
   get pid(): number | undefined {
     return this.#child.pid;
+  }
+
+  get logFile(): string | undefined {
+    return this.#log?.file;
   }
 
   async #initialize() {
@@ -246,11 +292,50 @@ export class AgyProcess {
     }
   }
 
-  /** Whether the agy process and its pipes keep the host process alive. */
+  /** Whether the agy process and its pipes keep the host process alive. The log is read while they do. */
   #hold(on: boolean): void {
     for (const handle of [this.#child, this.#child.stdin, this.#child.stdout, this.#child.stderr] as unknown as ({ ref?: () => void; unref?: () => void } | null)[]) {
       if (on) handle?.ref?.();
       else handle?.unref?.();
+    }
+    const log = this.#log;
+    if (!log) return;
+    if (on && !log.timer && this.#exited === undefined) log.timer = setInterval(() => this.#readLog(), LOG_POLL_MS).unref();
+    else if (!on && log.timer) {
+      clearInterval(log.timer);
+      log.timer = undefined;
+    }
+  }
+
+  /** What agy's log gained: its failed attempts go to the handler. */
+  #readLog(): void {
+    const log = this.#log!;
+    let text = "";
+    try {
+      const fd = openSync(log.file, "r");
+      try {
+        const size = fstatSync(fd).size;
+        if (size < log.offset) log.offset = 0;
+        while (log.offset < size) {
+          const buffer = Buffer.alloc(Math.min(size - log.offset, 1 << 20));
+          const read = readSync(fd, buffer, 0, buffer.length, log.offset);
+          if (read <= 0) break;
+          log.offset += read;
+          text += log.decoder.write(buffer.subarray(0, read));
+        }
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // Not there yet, or gone: nothing to read.
+      return;
+    }
+    if (text === "") return;
+    const lines = (log.rest + text).split("\n");
+    log.rest = lines.pop() ?? "";
+    for (const line of lines) {
+      const match = FAILED_ATTEMPT.exec(line);
+      if (match) this.#handlers.failedAttempt?.(this, { thread: match[1]!, attempt: Number(match[2]), error: match[3]! });
     }
   }
 
