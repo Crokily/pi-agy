@@ -1,6 +1,6 @@
 {
   "name": "@pots/pi-agy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Gemini and the other models of a Google AI subscription in pi and Pots, through Google's unmodified Antigravity CLI (agy acp)",
   "type": "module",
   "license": "MIT",
