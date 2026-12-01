@@ -70,7 +70,8 @@ export function resultText(result: ToolResultMessage): string {
 
 /**
  * The messages AGY has not seen, as prompt blocks: system changes as pi words them for providers that take system
- * messages in the middle of a conversation, user messages as they are, and tool results whose call no longer waits.
+ * messages in the middle of a conversation, user messages as they are, tool results whose call no longer waits, with
+ * their images, and the answers of another model this conversation used meanwhile, with their tool calls.
  */
 export function promptBlocks(messages: readonly Message[]): PromptBlock[] {
   const blocks: PromptBlock[] = [];
@@ -81,7 +82,12 @@ export function promptBlocks(messages: readonly Message[]): PromptBlock[] {
     } else if (message.role === "user") {
       blocks.push(...blocksOf((message as UserMessage).content, blocks.length === 0));
     } else if (message.role === "toolResult") {
-      blocks.push({ type: "text", text: resultText(message as ToolResultMessage) });
+      const result = message as ToolResultMessage;
+      blocks.push({ type: "text", text: resultText({ ...result, content: result.content.filter((part) => part.type === "text") }) });
+      for (const part of result.content) if (part.type === "image") blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+    } else if (message.role === "assistant") {
+      const text = historyText([message]);
+      if (text) blocks.push({ type: "text", text: `Meanwhile, with another model:\n${text}` });
     }
   }
   return blocks;

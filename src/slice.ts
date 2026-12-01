@@ -71,7 +71,7 @@ export class SliceWriter {
     Object.assign(this.message.usage, usage);
   }
 
-  done(reason: "stop" | "toolUse"): AssistantMessage {
+  done(reason: "stop" | "toolUse" | "length"): AssistantMessage {
     this.start();
     this.#close();
     this.#ended = true;

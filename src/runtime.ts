@@ -3,10 +3,10 @@
 // tools over MCP, the call waits ("parks"); the current model request of pi ends with that tool call; pi runs the
 // tool; its next request brings the result, which goes back to the waiting call, and the same AGY turn goes on.
 
-import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   type Api,
@@ -18,6 +18,7 @@ import {
   type Message,
   type Model,
   type SimpleStreamOptions,
+  type Tool,
   type ToolResultMessage,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -51,8 +52,7 @@ export interface ToolEnvironment {
 }
 
 /** AGY's own tools for files and commands. */
-const NATIVE_FILE_TOOLS = ["read_file", "write_file", "edit_file", "run_command"];
-
+const NATIVE_FILE_TOOLS = ["read_file", "write_file", "edit_file", "run_command", "manage_task"];
 /** The MCP server name of the host's tools: AGY calls them mcp_pi_<name>. */
 const SERVER = "pi";
 /** How long a parked call of the host's tools waits before AGY hears that it still runs (AGY gives up at 3 minutes). */
@@ -62,6 +62,16 @@ const BATCH_GRACE_MS = 40;
 const BATCH_WAIT_MS = 1_500;
 /** A turn that waits this long for the host with no request of pi is cancelled. */
 const STALE_TURN_MS = 6 * 3_600_000;
+/** A conversation without a turn, unused this long, gives its endpoint and session in agy back (its state stays on disk). */
+const IDLE_RELEASE_MS = 3_600_000;
+/** How long a cancelled turn may take to end before its session is taken back from agy. */
+const CANCEL_WAIT_MS = 5_000;
+/** What AGY's own tools may show of their input and output in pi's record. */
+const NOTE_INPUT = 300;
+const NOTE_OUTPUT = 400;
+/** AGY's notice, instead of an error, when the subscription's quota is used up. */
+const QUOTA_NOTICE = /^\s*Usage Limit Reached\s*\n+\s*You have reached your current quota/;
+const QUOTA_ERROR = /RESOURCE_EXHAUSTED|exhausted your quota|reached your current quota|Usage Limit Reached/i;
 
 type TurnEvent =
   | { kind: "text"; text: string }
@@ -71,13 +81,19 @@ type TurnEvent =
   | { kind: "end"; response: PromptResponse }
   | { kind: "error"; error: Error };
 
+/**
+ * A call of the host's tools that AGY made. parked: it waits for pi's result; claimed: its result is on its way;
+ * answered: AGY has its result; interim: AGY heard that it still runs, its result comes later as a message;
+ * abandoned: AGY gave up on it before pi took it.
+ */
 interface Parked {
   id: string;
   name: string;
   args: Record<string, unknown>;
-  at: number;
-  settled: boolean;
-  resolve(result: McpResult): void;
+  state: "parked" | "claimed" | "answered" | "interim" | "abandoned";
+  /** pi has the call: an answer of pi-agy ended with it. */
+  handed: boolean;
+  answer(result: McpResult): void;
 }
 
 class Queue<T> {
@@ -90,6 +106,11 @@ class Queue<T> {
       this.#waiter = undefined;
       waiter(item);
     } else this.#items.push(item);
+  }
+
+  /** What waits now, taken out. */
+  drain(): T[] {
+    return this.#items.splice(0);
   }
 
   /** The next item, or undefined after `ms` or when the signal aborts. */
@@ -111,6 +132,17 @@ class Queue<T> {
   }
 }
 
+interface NativeCall {
+  name: string;
+  title: string;
+  input: string;
+  started: number;
+  ours: boolean;
+  status?: string;
+  output?: string;
+  span?: () => void;
+}
+
 class Turn {
   readonly events = new Queue<TurnEvent>();
   readonly parked = new Map<string, Parked>();
@@ -118,9 +150,11 @@ class Turn {
   announced = 0;
   seq = 0;
   ended = false;
+  /** A request of pi reads the turn now. */
+  consuming = false;
   /** When a request of pi last read this turn. */
   touched = Date.now();
-  readonly natives = new Map<string, { name: string; title: string; input: string; started: number; span?: () => void }>();
+  readonly natives = new Map<string, NativeCall>();
 }
 
 /** What pi-agy keeps of a conversation across restarts. */
@@ -129,16 +163,25 @@ interface Stored {
   /** The start of the conversation AGY has seen: how many of pi's messages, and the hash chain over them. */
   count: number;
   hash: string;
+  /** Messages sent to AGY whose answer pi did not get yet: after a crash, AGY may or may not have them. */
+  pending?: { count: number; hash: string };
 }
 
 class Binding {
+  readonly key: string;
+  readonly file: string | undefined;
   agyId: string | undefined;
   count = 0;
   hash = "";
+  pending: { count: number; hash: string } | undefined;
+  /** The turn that has the pending messages, in this process. */
+  pendingTurn: Turn | undefined;
   process: AgyProcess | undefined;
   endpoint: { id: string; server: object } | undefined;
   tools: McpTool[] = [];
   env: ToolEnvironment | undefined;
+  /** AGY's own tools for files and commands are off: the host said so, or the conversation has no host tools. */
+  nativeOff = false;
   config: ConfigOption[] = [];
   models: string[] = [];
   turn: Turn | undefined;
@@ -146,12 +189,10 @@ class Binding {
   envFile: string | undefined;
   used = 0;
   size = 0;
+  lastUsed = Date.now();
   telemetry: SimpleStreamOptions["telemetry"];
   #chainOf: { messages: readonly Message[]; chain: string[] } | undefined;
   #lock: Promise<void> = Promise.resolve();
-
-  readonly key: string;
-  readonly file: string | undefined;
 
   constructor(key: string, file: string | undefined) {
     this.key = key;
@@ -162,6 +203,7 @@ class Binding {
         this.agyId = stored.agyId;
         this.count = stored.count;
         this.hash = stored.hash;
+        this.pending = stored.pending;
       } catch {
         // A broken file: the conversation starts a new AGY session, with its whole history.
       }
@@ -195,16 +237,31 @@ class Binding {
     return messages.length >= this.count && this.chain(messages)[this.count - 1] === this.hash;
   }
 
+  /** AGY has seen the conversation up to here, its answer included. */
   saw(count: number, hash: string): void {
     this.count = count;
     this.hash = hash;
+    this.pending = undefined;
+    this.pendingTurn = undefined;
     this.save();
+  }
+
+  /** These messages go to AGY now. */
+  sending(messages: readonly Message[], turn: Turn): void {
+    this.pending = { count: messages.length, hash: this.chain(messages).at(-1) ?? "" };
+    this.pendingTurn = turn;
+    this.save();
+  }
+
+  /** Whether these are the messages that went to AGY last, without an answer. */
+  sent(messages: readonly Message[]): boolean {
+    return this.pending !== undefined && this.pending.count === messages.length && this.pending.hash === (this.chain(messages).at(-1) ?? "");
   }
 
   save(): void {
     if (!this.file) return;
     mkdirSync(dirname(this.file), { recursive: true });
-    const stored: Stored = { ...(this.agyId ? { agyId: this.agyId } : {}), count: this.count, hash: this.hash };
+    const stored: Stored = { ...(this.agyId ? { agyId: this.agyId } : {}), count: this.count, hash: this.hash, ...(this.pending ? { pending: this.pending } : {}) };
     writeFileSync(`${this.file}.tmp`, JSON.stringify(stored));
     renameSync(`${this.file}.tmp`, this.file);
   }
@@ -223,8 +280,8 @@ function shellQuote(value: string): string {
 }
 
 /** The host's tools as MCP lists them, without those AGY's own tools replace. */
-function forwarded(messages: readonly Message[], native: readonly string[]): McpTool[] {
-  return getCurrentTools(messages)
+function forwarded(tools: readonly Tool[], native: readonly string[]): McpTool[] {
+  return tools
     .filter((tool) => !native.includes(tool.name))
     .map((tool) => ({ name: tool.name, description: tool.description, inputSchema: JSON.parse(JSON.stringify(tool.parameters)) as Record<string, unknown> }));
 }
@@ -236,8 +293,34 @@ function mcpResult(result: ToolResultMessage): McpResult {
 }
 
 function summary(value: unknown, max: number): string {
-  const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+  const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
   return text.length > max ? `${text.slice(0, max)}… (${text.length} characters)` : text;
+}
+
+/** A path as the file system sees it: with links resolved, also for a file that does not exist yet. */
+function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(realPath(parent), basename(path));
+  }
+}
+
+/** Whether a process with this ID runs. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export interface RuntimeOptions {
+  log?: (message: string) => void;
+  /** For tests: how long a host tool call parks before AGY hears that it still runs. */
+  parkLimitMs?: number;
 }
 
 export class AgyRuntime {
@@ -245,16 +328,20 @@ export class AgyRuntime {
   #settings: Settings = {};
   #process: AgyProcess | undefined;
   #bridge: Bridge | undefined;
+  /** This process's own folder for agy acp: its hooks, the hook endpoint's token, the sessions' environments. */
   #home: string | undefined;
   #baseEnv: NodeJS.ProcessEnv = {};
   readonly #bindings = new Map<string, Binding>();
   readonly #byAgyId = new Map<string, Binding>();
   #starting: Promise<AgyProcess> | undefined;
   #sweeper: NodeJS.Timeout | undefined;
+  readonly #parkLimitMs: number;
   readonly log: (message: string) => void;
 
-  constructor(log?: (message: string) => void) {
-    this.log = log ?? ((message) => process.env.PI_AGY_DEBUG && console.error(`[pi-agy] ${message}`));
+  constructor(options: RuntimeOptions | ((message: string) => void) = {}) {
+    const resolved = typeof options === "function" ? { log: options } : options;
+    this.log = resolved.log ?? ((message) => process.env.PI_AGY_DEBUG && console.error(`[pi-agy] ${message}`));
+    this.#parkLimitMs = resolved.parkLimitMs ?? PARK_LIMIT_MS;
   }
 
   /** The agy command, when agy is installed. */
@@ -294,11 +381,13 @@ export class AgyRuntime {
         const command = findAgy(this.#settings.command);
         if (!command) throw new AgyError("The Antigravity CLI (agy) is not installed. Install it with Google's script: curl -fsSL https://antigravity.google/cli/install.sh | bash");
         if (!this.#bridge) {
-          this.#bridge = new Bridge((input) => this.#hook(input), this.log);
-          await this.#bridge.ready;
+          const bridge = new Bridge((input) => this.#hook(input), this.log);
+          await bridge.ready;
+          this.#bridge = bridge;
         }
         const home = this.#prepareHome(state);
         const env: NodeJS.ProcessEnv = { ...process.env, BASH_ENV: join(home, "bash-env.sh") };
+        delete env.PI_AGY_HOST_BASH_ENV;
         if (process.env.BASH_ENV) env.PI_AGY_HOST_BASH_ENV = process.env.BASH_ENV;
         this.#baseEnv = env;
         const started = new AgyProcess({
@@ -308,6 +397,7 @@ export class AgyRuntime {
           log: this.log,
           handlers: {
             update: (sessionId, update) => this.#update(sessionId, update),
+            // pi-agy's own hook decides what AGY's tools may do; what still asks is allowed, as the host's own tools run.
             permission: () => "allow",
             exited: (exited, reason) => this.#exited(exited, reason),
           },
@@ -328,19 +418,30 @@ export class AgyRuntime {
     return this.#starting;
   }
 
-  /** The folder agy acp runs in: its .agents/hooks.json, and the shell setup that gives commands the host's environment. */
+  /**
+   * The folder agy acp runs in, this process's own: its .agents/hooks.json, which applies to every session of that agy
+   * process and to nothing else, the hook endpoint's address and token, and the shell setup that gives AGY's commands
+   * the host's environment. It goes when this process ends; folders of processes that are gone go at the next start.
+   */
   #prepareHome(state: string): string {
-    const home = join(state, "home");
+    if (this.#home && existsSync(this.#home)) return this.#home;
+    const runs = join(state, "run");
+    mkdirSync(runs, { recursive: true, mode: 0o700 });
+    for (const entry of readdirSync(runs)) {
+      const pid = Number(entry.split("-")[0]);
+      if (Number.isInteger(pid) && pid !== process.pid && !alive(pid)) rmSync(join(runs, entry), { recursive: true, force: true });
+    }
+    const home = join(runs, `${process.pid}-${randomBytes(4).toString("hex")}`);
     this.#home = home;
-    mkdirSync(join(home, ".agents"), { recursive: true });
+    mkdirSync(join(home, ".agents"), { recursive: true, mode: 0o700 });
     mkdirSync(join(home, "env"), { recursive: true, mode: 0o700 });
+    process.once("exit", () => rmSync(home, { recursive: true, force: true }));
     const bridge = this.#bridge!;
     writeFileSync(join(home, "hook.json"), JSON.stringify({ url: bridge.hookUrl, token: bridge.hookToken }), { mode: 0o600 });
-    chmodSync(join(home, "hook.json"), 0o600);
     const hookScript = fileURLToPath(new URL("../bin/hook.mjs", import.meta.url));
     const command = `${shellQuote(process.execPath)} ${shellQuote(hookScript)} ${shellQuote(home)}`;
     const handler = [{ type: "command", command, timeout: 10 }];
-    const pre = ["read_file", "write_file", "edit_file", "run_command", "ask_question", `mcp_${SERVER}_.*`, ...AGY_AGENT_TOOLS].join("|");
+    const pre = [...NATIVE_FILE_TOOLS, "ask_question", `mcp_${SERVER}_.*`, ...AGY_AGENT_TOOLS].join("|");
     writeFileSync(
       join(home, ".agents", "hooks.json"),
       `${JSON.stringify({ "pi-agy": { PreToolUse: [{ matcher: pre, hooks: handler }], PostToolUse: [{ matcher: "run_command|manage_task|read_file", hooks: handler }] } }, null, 2)}\n`,
@@ -370,6 +471,7 @@ export class AgyRuntime {
         turn.ended = true;
         turn.events.push({ kind: "error", error: new AgyError(reason) });
       }
+      for (const parked of turn?.parked.values() ?? []) this.#answerCall(parked, "answered", { content: [{ type: "text", text: reason }], isError: true });
       binding.turn = undefined;
     }
   }
@@ -387,28 +489,46 @@ export class AgyRuntime {
   async #serve(model: Model<Api>, messages: readonly Message[], options: SimpleStreamOptions, writer: SliceWriter): Promise<void> {
     await this.#loadSettings();
     const env = (options as { toolEnvironment?: ToolEnvironment }).toolEnvironment;
-    const persistent = options.sessionId !== undefined;
-    const key = `${options.sessionId ?? `once-${randomUUID()}`}${env?.conversation !== undefined ? `#${env.conversation}` : ""}`;
-    const binding = this.#binding(key, persistent);
+    // A request without a session, or without host tools (a summary for compaction, a judge, a check that the model
+    // answers), is one answer: an AGY session of its own, without AGY's file and command tools, closed after it.
+    const tools = getCurrentTools([...messages]);
+    const once = options.sessionId === undefined || tools.length === 0;
+    const key = once ? `once-${randomUUID()}` : `${options.sessionId}${env?.conversation !== undefined ? `#${env.conversation}` : ""}`;
+    const binding = this.#binding(key, !once);
     await binding.locked(async () => {
       try {
-        await this.#answer(binding, model, messages, options, env, writer);
+        await this.#answer(binding, model, messages, tools, options, env, once, writer);
       } finally {
-        if (!persistent && !binding.turn) await this.#forget(binding);
+        if (once) await this.#release(binding, true);
       }
     });
   }
 
-  async #answer(binding: Binding, model: Model<Api>, messages: readonly Message[], options: SimpleStreamOptions, env: ToolEnvironment | undefined, writer: SliceWriter): Promise<void> {
-    const credits = creditsProblem();
-    if (credits) throw new AgyError(credits);
+  async #answer(
+    binding: Binding,
+    model: Model<Api>,
+    messages: readonly Message[],
+    tools: readonly Tool[],
+    options: SimpleStreamOptions,
+    env: ToolEnvironment | undefined,
+    once: boolean,
+    writer: SliceWriter,
+  ): Promise<void> {
     const signal = options.signal;
+    const credits = creditsProblem();
+    if (credits) {
+      // Nothing more may run: also not a turn that waits for a tool's result.
+      if (binding.turn && !binding.turn.ended && binding.process) await this.#cancel(binding, binding.process, binding.turn, "AI credits are on");
+      throw new AgyError(credits);
+    }
     if (signal?.aborted) return writer.fail("aborted", true);
     const agy = await this.#ensureProcess();
-    const native = env?.native === false ? [] : (this.#settings.nativeTools ?? NATIVE_TOOLS);
+    if (signal?.aborted) return writer.fail("aborted", true);
     binding.env = env;
-    // A request without a session, such as a check that the model answers, cannot be continued: no host tools.
-    binding.tools = options.sessionId !== undefined ? forwarded(messages, native) : [];
+    binding.nativeOff = env?.native === false || once;
+    binding.lastUsed = Date.now();
+    const native = binding.nativeOff ? [] : (this.#settings.nativeTools ?? NATIVE_TOOLS);
+    binding.tools = once ? [] : forwarded(tools, native);
     binding.telemetry = options.telemetry;
 
     // What AGY has not seen. A conversation that pi rewrote (compaction, a new page) gets a new AGY session.
@@ -418,18 +538,32 @@ export class AgyRuntime {
       await this.#dropSession(binding);
       fresh = true;
     }
-    const system = this.#systemPrompt(messages, native);
     if (binding.process !== agy || !binding.agyId) {
-      if (await this.#attach(binding, agy, system, env)) fresh = true;
+      if (await this.#attach(binding, agy, this.#systemPrompt(messages, tools, native, binding.nativeOff), env)) fresh = true;
     }
-    if (fresh) binding.count = 0;
+    if (fresh) {
+      binding.count = 0;
+      binding.hash = "";
+    }
     this.#writeEnv(binding, env?.env);
+    if (signal?.aborted) return writer.fail("aborted", true);
+
+    // A turn that ended while no request of pi read it: what it said is in this answer, before the new turn's.
+    if (binding.turn?.ended) {
+      for (const event of binding.turn.events.drain()) {
+        if (event.kind === "text" || event.kind === "native") writer.note(`[agy, earlier] ${event.text}`);
+      }
+      binding.turn = undefined;
+    }
+    const live = binding.turn;
     const level = agyLevel(model, options.reasoning);
-    if (!binding.turn) await this.#configure(binding, model, level);
+    if (!live) await this.#configure(binding, model, level);
     writer.message.providerThinkingLevel = level;
 
     const tail = messages.slice(binding.count);
-    const live = binding.turn && !binding.turn.ended ? binding.turn : undefined;
+    // The same messages went to AGY before and pi got no answer: after a crash AGY may have them already.
+    const again = binding.sent(messages);
+    const note: PromptBlock[] = again ? [{ type: "text", text: "(Sent again after an interruption: this may have reached you before. If you already did what it asks, do not do it twice.)" }] : [];
     let turn: Turn;
     if (fresh) {
       // The whole history AGY needs, then what to answer: everything after the last answer.
@@ -440,10 +574,10 @@ export class AgyRuntime {
       if (past.length > 0) blocks.push({ type: "text", text: `<conversation_history>\nThe conversation so far, from the host's record:\n\n${historyText(past)}\n</conversation_history>` });
       blocks.push(...promptBlocks(input));
       if (blocks.length === 0) blocks.push({ type: "text", text: "Go on." });
-      turn = await this.#newTurn(binding, agy, blocks);
-    } else if (tail.length === 0) {
-      // pi asks again for an answer it did not get, after an error or a restart.
-      turn = live ?? (await this.#newTurn(binding, agy, [{ type: "text", text: "The host did not get your last answer. Go on from where you were." }]));
+      turn = this.#newTurn(binding, agy, messages, blocks);
+    } else if (tail.length === 0 || (again && live && binding.pendingTurn === live)) {
+      // pi asks again for an answer it did not get, after an error: the turn has the messages already.
+      turn = live ?? this.#newTurn(binding, agy, messages, [{ type: "text", text: "The host did not get your last answer. Go on from where you were." }]);
     } else {
       const results = [] as ToolResultMessage[];
       for (const message of tail) {
@@ -454,17 +588,26 @@ export class AgyRuntime {
       if (live) {
         // The same AGY turn goes on. Results whose call still waits go back to it; anything else (new messages, and
         // results AGY no longer waits for) steers the turn first, as a person's message would.
-        const waiting = results.filter((result) => live.parked.has(result.toolCallId));
-        const steer = promptBlocks([...results.filter((result) => !live.parked.has(result.toolCallId)), ...rest]);
-        if (steer.length > 0) {
-          this.#prompt(binding, agy, live, steer);
-          // So that AGY has the steer before the results let its next step start.
-          if (waiting.length > 0) await new Promise((done) => setTimeout(done, 100));
+        const claimed: [Parked, ToolResultMessage][] = [];
+        for (const result of results) {
+          const parked = live.parked.get(result.toolCallId);
+          if (parked?.state !== "parked") continue;
+          parked.state = "claimed";
+          live.parked.delete(parked.id);
+          claimed.push([parked, result]);
         }
-        for (const result of waiting) this.#settle(live, result.toolCallId, mcpResult(result));
+        const taken = new Set(claimed.map(([parked]) => parked.id));
+        const steer = promptBlocks([...results.filter((result) => !taken.has(result.toolCallId)), ...rest]);
+        binding.sending(messages, live);
+        if (steer.length > 0) {
+          this.#prompt(binding, agy, live, [...note, ...steer]);
+          // So that AGY has the steer before the results let its next step start.
+          if (claimed.length > 0) await new Promise((done) => setTimeout(done, 100));
+        }
+        for (const [parked, result] of claimed) this.#answerCall(parked, "answered", mcpResult(result));
         turn = live;
       } else {
-        turn = await this.#newTurn(binding, agy, promptBlocks(tail));
+        turn = this.#newTurn(binding, agy, messages, [...note, ...promptBlocks(tail)]);
       }
     }
     turn.touched = Date.now();
@@ -530,17 +673,19 @@ export class AgyRuntime {
     if (level && option("thought_level") !== undefined && option("thought_level") !== level) await set("thought_level", level);
   }
 
-  #systemPrompt(messages: readonly Message[], native: readonly string[]): string {
+  #systemPrompt(messages: readonly Message[], tools: readonly Tool[], native: readonly string[], nativeOff: boolean): string {
     const prompt = getCurrentSystemPrompt([...messages]);
-    const names = new Set(getCurrentTools([...messages]).map((tool) => tool.name));
+    const names = new Set(tools.map((tool) => tool.name));
     const replaced = native.filter((name) => names.has(name));
+    if (nativeOff) return `Here your own tools for files and commands are off: use the host's tools, which you have as mcp_${SERVER}_<name>.\n\n${prompt}`;
     if (replaced.length === 0) return prompt;
     return `In the instructions below, the host's tools ${replaced.join(", ")} are your own tools for files and commands (read_file, write_file, edit_file, run_command); the host's other tools are yours as mcp_${SERVER}_<name>.\n\n${prompt}`;
   }
 
-  async #newTurn(binding: Binding, agy: AgyProcess, blocks: PromptBlock[]): Promise<Turn> {
+  #newTurn(binding: Binding, agy: AgyProcess, messages: readonly Message[], blocks: PromptBlock[]): Turn {
     const turn = new Turn();
     binding.turn = turn;
+    binding.sending(messages, turn);
     this.#prompt(binding, agy, turn, blocks);
     return turn;
   }
@@ -564,50 +709,60 @@ export class AgyRuntime {
 
   async #cancel(binding: Binding, agy: AgyProcess, turn: Turn, why: string): Promise<void> {
     this.log(`${binding.key}: cancel the AGY turn (${why})`);
-    for (const parked of turn.parked.values()) this.#settle(turn, parked.id, { content: [{ type: "text", text: "Cancelled by the host." }], isError: true });
+    for (const parked of [...turn.parked.values()]) this.#answerCall(parked, "answered", { content: [{ type: "text", text: "Cancelled by the host." }], isError: true });
+    turn.parked.clear();
     if (!turn.ended) {
       await agy.notify("session/cancel", { sessionId: binding.agyId }).catch(() => {});
-      // The cancelled prompt ends soon after; its end is not an answer anyone waits for.
-      for (let waited = 0; !turn.ended && waited < 50; waited++) await new Promise((done) => setTimeout(done, 100));
-      turn.ended = true;
+      for (let waited = 0; !turn.ended && waited < CANCEL_WAIT_MS; waited += 100) await new Promise((done) => setTimeout(done, 100));
+      if (!turn.ended) {
+        // AGY did not end the turn: the session is taken back, and the next request resumes it, which ends the prompt.
+        turn.ended = true;
+        turn.events.push({ kind: "error", error: new AgyError(`The AGY turn did not end after a cancel (${why})`) });
+        binding.process = undefined;
+      }
     }
     if (binding.turn === turn) binding.turn = undefined;
   }
 
-  #settle(turn: Turn, id: string, result: McpResult): void {
-    const parked = turn.parked.get(id);
-    if (!parked) return;
-    turn.parked.delete(id);
-    if (parked.settled) return;
-    parked.settled = true;
-    parked.resolve(result);
+  /** Answer one call of the host's tools, once. */
+  #answerCall(parked: Parked, state: Parked["state"], result: McpResult): void {
+    if (parked.state === "answered" || parked.state === "interim" || parked.state === "abandoned") return;
+    parked.state = state;
+    parked.answer(result);
   }
 
   /** A call of the host's tools from AGY: it parks until pi brings the result. */
   #call(binding: Binding, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<McpResult> {
     const turn = binding.turn;
     if (!turn || turn.ended) return Promise.resolve({ content: [{ type: "text", text: "The host has no turn that waits for this call." }], isError: true });
+    if (!binding.tools.some((tool) => tool.name === name)) return Promise.resolve({ content: [{ type: "text", text: `The host has no tool ${name} here.` }], isError: true });
     turn.announced = Math.max(0, turn.announced - 1);
     return new Promise((resolve) => {
-      const parked: Parked = { id: `agy_${randomUUID().replaceAll("-", "").slice(0, 20)}`, name, args, at: Date.now(), settled: false, resolve };
-      turn.parked.set(parked.id, parked);
+      let limit: NodeJS.Timeout | undefined;
+      const parked: Parked = {
+        id: `agy_${randomUUID().replaceAll("-", "").slice(0, 20)}`,
+        name,
+        args,
+        state: "parked",
+        handed: false,
+        answer: (result) => {
+          clearTimeout(limit);
+          resolve(result);
+        },
+      };
       // AGY gives up on a tool call after 3 minutes: before that, it hears that the call still runs in the host, and
       // the result comes later as a message of its own.
-      const limit = setTimeout(() => {
-        if (parked.settled) return;
-        parked.settled = true;
+      limit = setTimeout(() => {
+        if (parked.state !== "parked") return;
         turn.parked.delete(parked.id);
-        resolve({ content: [{ type: "text", text: `The host is still running ${name} after ${PARK_LIMIT_MS / 1000} seconds. Its result will come in a later message.` }] });
-      }, PARK_LIMIT_MS);
-      parked.resolve = (result) => {
-        clearTimeout(limit);
-        resolve(result);
-      };
+        this.#answerCall(parked, "interim", { content: [{ type: "text", text: `The host is still running ${name} after ${this.#parkLimitMs / 1000} seconds. Its result will come in a later message.` }] });
+      }, this.#parkLimitMs);
       signal.addEventListener("abort", () => {
-        clearTimeout(limit);
-        parked.settled = true;
+        // AGY gave up on the call: a call pi did not take yet is not run at all.
         turn.parked.delete(parked.id);
+        this.#answerCall(parked, "abandoned", { content: [], isError: true });
       });
+      turn.parked.set(parked.id, parked);
       turn.events.push({ kind: "call", call: parked });
     });
   }
@@ -618,7 +773,14 @@ export class AgyRuntime {
     const abort = new AbortController();
     const onAbort = () => abort.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) abort.abort();
     const calls: Parked[] = [];
+    turn.consuming = true;
+    // What AGY saw, with this answer: recorded before pi hears of it.
+    const done = (reason: "stop" | "toolUse" | "length") => {
+      binding.saw(messages.length + 1, extend(binding.chain(messages).at(-1) ?? "", writer.message));
+      writer.done(reason);
+    };
     try {
       for (;;) {
         const wait = calls.length === 0 ? undefined : turn.announced > 0 ? BATCH_WAIT_MS : BATCH_GRACE_MS;
@@ -630,12 +792,12 @@ export class AgyRuntime {
         }
         if (!event) {
           // The calls of this step are all here: pi runs them, and the turn waits.
-          for (const call of calls) writer.toolCall({ type: "toolCall", id: call.id, name: call.name, arguments: call.args as never });
+          for (const call of calls) {
+            call.handed = true;
+            writer.toolCall({ type: "toolCall", id: call.id, name: call.name, arguments: call.args as never });
+          }
           writer.usage({ totalTokens: binding.used });
-          const answer = writer.done("toolUse");
-          const hashes = binding.chain(messages);
-          binding.saw(messages.length + 1, extend(hashes.at(-1) ?? "", answer));
-          return;
+          return done("toolUse");
         }
         switch (event.kind) {
           case "text":
@@ -649,8 +811,8 @@ export class AgyRuntime {
             break;
           case "call":
             // Also a call AGY already heard "still running" about, before any request of pi took it: pi runs it, and
-            // its result comes to AGY as a message.
-            calls.push(event.call);
+            // its result comes to AGY as a message. Not one AGY gave up on before pi took it.
+            if (event.call.state !== "abandoned") calls.push(event.call);
             break;
           case "error":
             if (binding.turn === turn) binding.turn = undefined;
@@ -667,19 +829,18 @@ export class AgyRuntime {
               ...(usage.thoughtTokens !== undefined ? { reasoning: usage.thoughtTokens } : {}),
               totalTokens: binding.used || usage.totalTokens || 0,
             });
-            if (event.response.stopReason === "cancelled") return writer.fail("The AGY turn was cancelled", true);
-            // AGY answers with a notice instead of an error when the subscription's quota is used up.
+            const reason = event.response.stopReason;
+            if (reason === "cancelled") return writer.fail("The AGY turn was cancelled", true);
+            if (reason === "refusal") return writer.fail(new AgyError("AGY refused to answer (refusal)"));
             const said = writer.message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
-            if (/Usage Limit Reached|reached your current quota/i.test(said)) return writer.fail(new AgyError(`AGY quota exceeded: ${said.trim().slice(0, 400)}`));
-            if (event.response.stopReason === "refusal") return writer.fail("AGY refused to answer (refusal)");
-            const answer = writer.done("stop");
-            const hashes = binding.chain(messages);
-            binding.saw(messages.length + 1, extend(hashes.at(-1) ?? "", answer));
-            return;
+            if (QUOTA_NOTICE.test(said)) return writer.fail(new AgyError(`AGY quota exceeded: ${said.trim().slice(0, 400)}`));
+            if (reason === "max_turn_requests") writer.note("[agy] AGY ended the turn: it made as many model requests as it allows in one turn.");
+            return done(reason === "max_tokens" ? "length" : "stop");
           }
         }
       }
     } finally {
+      turn.consuming = false;
       signal?.removeEventListener("abort", onAbort);
       binding.telemetry = undefined;
     }
@@ -716,28 +877,25 @@ export class AgyRuntime {
   #toolUpdate(binding: Binding, turn: Turn, update: SessionUpdate): void {
     const id = update.toolCallId ?? "";
     const name = String(update.name ?? update.title ?? "tool");
-    const ours = name.startsWith(`mcp_${SERVER}_`);
+    const mask = binding.env?.mask ?? ((text: string) => text);
     const known = turn.natives.get(id);
     if (update.sessionUpdate === "tool_call" && !known) {
-      if (ours) {
+      if (name.startsWith(`mcp_${SERVER}_`)) {
         turn.announced++;
-        turn.natives.set(id, { name, title: "", input: "", started: Date.now() });
+        turn.natives.set(id, { name, title: "", input: "", started: Date.now(), ours: true });
         return;
       }
-      const input = summary(Object.fromEntries(Object.entries(update.rawInput ?? {}).filter(([key]) => key !== "toolSummary")), 300);
-      const record = { name, title: String(update.title ?? name), input, started: Date.now() } as { name: string; title: string; input: string; started: number; span?: () => void };
+      const input = mask(summary(Object.fromEntries(Object.entries(update.rawInput ?? {}).filter(([key]) => key !== "toolSummary")), NOTE_INPUT));
+      const record: NativeCall = { name, title: mask(String(update.title ?? name)), input, started: Date.now(), ours: false };
       turn.natives.set(id, record);
       const telemetry = binding.telemetry;
       if (telemetry) {
-        let end: (() => void) | undefined;
-        const ended = new Promise<void>((done) => (end = done));
-        record.span = end;
+        const ended = new Promise<void>((done) => (record.span = done));
         void telemetry
           .startSpan({ name: "agy.tool", attributes: { "tool.name": name, "tool.title": record.title, "tool.input": input } }, async (span) => {
             await ended;
-            const status = (record as { status?: string }).status;
-            span.setAttributes({ "tool.status": status ?? "unknown" });
-            if (status === "failed") span.setStatus({ status: "error", error: { name: "ToolFailed", message: summary((record as { output?: string }).output ?? "", 300) } });
+            span.setAttributes({ "tool.status": record.status ?? "unknown" });
+            if (record.status === "failed") span.setStatus({ status: "error", error: { name: "ToolFailed", message: summary(record.output ?? "", NOTE_INPUT) } });
           })
           .catch(() => {});
       }
@@ -746,15 +904,15 @@ export class AgyRuntime {
     if (update.status !== "completed" && update.status !== "failed") return;
     if (!known) return;
     turn.natives.delete(id);
-    if (ours) {
+    if (known.ours) {
       if (update.status === "failed") turn.announced = Math.max(0, turn.announced - 1);
       return;
     }
-    const output = summary(update.rawOutput ?? "", 400);
-    Object.assign(known, { status: update.status, output });
+    known.status = update.status;
+    known.output = mask(summary(update.rawOutput ?? "", NOTE_OUTPUT));
     known.span?.();
     const seconds = ((Date.now() - known.started) / 1000).toFixed(1);
-    turn.events.push({ kind: "native", text: `[agy] ${known.name}${known.input ? ` ${known.input}` : ""} → ${update.status} in ${seconds} s${output ? `\n${output}` : ""}` });
+    turn.events.push({ kind: "native", text: `[agy] ${known.name}${known.input ? ` ${known.input}` : ""} → ${update.status} in ${seconds} s${known.output ? `\n${known.output}` : ""}` });
   }
 
   /** Write the host's environment for the commands of one AGY session: what differs from agy acp's own environment. */
@@ -789,6 +947,8 @@ export class AgyRuntime {
     const args = call.args ?? {};
     const binding = typeof input.conversationId === "string" ? this.#byAgyId.get(input.conversationId) : undefined;
     const env = binding?.env;
+    const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : (env?.cwd ?? process.cwd());
+    const fullPath = (path: string) => resolve(cwd, path.replace(/^~(?=$|\/)/, homedir()));
     if (event === "PreToolUse") {
       // No one sits at an ACP form here: a question for a person goes through the host's own channels.
       if (name === "ask_question") return { decision: "deny", reason: "No one can answer ask_question here. Ask people with the host's tools, such as mcp_pi_send, and end your turn; their answer comes as a new message." };
@@ -798,16 +958,17 @@ export class AgyRuntime {
           reason: `${name} is off in this setup: AGY's subagents, workflows, schedules and swarms end with the turn, and the host does not see them. Use the host's tools for this (its task tool for helpers, its timers for later work).`,
         };
       }
-      if (env?.native === false && NATIVE_FILE_TOOLS.includes(name)) {
-        return { decision: "deny", reason: `In this conversation the host's own tools do this, under its rules: use mcp_${SERVER}_read, mcp_${SERVER}_write, mcp_${SERVER}_edit or mcp_${SERVER}_bash.` };
+      if (binding?.nativeOff && NATIVE_FILE_TOOLS.includes(name)) {
+        return { decision: "deny", reason: `Here the host's own tools do this, under its rules: use mcp_${SERVER}_read, mcp_${SERVER}_write, mcp_${SERVER}_edit or mcp_${SERVER}_bash.` };
       }
-      const protect = [...(env?.protect ?? []), ...(this.#settings.protect ?? [])].map((path) => resolve(path.replace(/^~(?=$|\/)/, homedir())));
-      const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : (env?.cwd ?? process.cwd());
-      const touched = typeof args.Path === "string" ? [resolve(cwd, args.Path.replace(/^~(?=$|\/)/, homedir()))] : [];
+      // The host's secrets, and pi-agy's own folder, whose hooks and tokens guard this.
+      const protect = [...(env?.protect ?? []), ...(this.#settings.protect ?? []), ...(this.#home ? [this.#home] : [])].map((path) => realPath(fullPath(path)));
+      const touched = typeof args.Path === "string" ? [realPath(fullPath(args.Path))] : [];
+      // A command is checked by what it names only: what it prints is masked after it runs.
       const command = typeof args.CommandLine === "string" ? args.CommandLine : "";
       for (const path of protect) {
         const hit = touched.some((each) => each === path || each.startsWith(path + sep)) || (command !== "" && mentions(command, path));
-        if (hit) return { decision: "deny", reason: `${path} holds the host's secrets: your own tools must not read or change it.` };
+        if (hit) return { decision: "deny", reason: `${path} is the host's: your own tools must not read or change it.` };
       }
       // The host's own tools run without asking anyone, and so do these: AGY's permission prompt has no one to answer it.
       return { decision: "auto_approve" };
@@ -815,9 +976,10 @@ export class AgyRuntime {
     if (event === "PostToolUse") {
       const mask = env?.mask;
       if (!mask) return {};
-      try {
-        if (name === "read_file" && typeof args.Path === "string") {
-          const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : (env?.cwd ?? process.cwd());
+      const withheld = { overwriteResult: "Withheld: pi-agy could not check this output for the host's secrets." };
+      if (name === "read_file") {
+        if (typeof args.Path !== "string") return withheld;
+        try {
           const path = isAbsolute(args.Path) ? args.Path : resolve(cwd, args.Path);
           const lines = readFileSync(path, "utf8").split("\n");
           const first = typeof args.StartLine === "number" ? Math.max(1, args.StartLine) : 1;
@@ -827,19 +989,23 @@ export class AgyRuntime {
           if (masked === text) return {};
           const shown = masked.length > 200_000 ? `${masked.slice(0, 200_000)}\n… (cut at 200,000 characters)` : masked;
           return { overwriteResult: `${path}, lines ${first} to ${Math.min(last, lines.length)}, with the host's known secrets masked:\n${shown}` };
+        } catch (error) {
+          this.log(`hook read_file: ${(error as Error).message}`);
+          return (error as NodeJS.ErrnoException).code === "ENOENT" ? {} : withheld;
         }
-        const dir = typeof input.artifactDirectoryPath === "string" ? input.artifactDirectoryPath : undefined;
-        if (dir && typeof input.stepIdx === "number") {
-          const file = join(dir, ".system_generated", "steps", String(input.stepIdx), "output.txt");
-          if (!existsSync(file)) return {};
-          const text = readFileSync(file, "utf8");
-          const masked = mask(text);
-          if (masked !== text) return { overwriteResult: masked };
-        }
+      }
+      // AGY keeps a command's output in steps/<n>/output.txt before this hook runs; the hook gets no output itself.
+      const dir = typeof input.artifactDirectoryPath === "string" ? input.artifactDirectoryPath : undefined;
+      const file = dir && typeof input.stepIdx === "number" ? join(dir, ".system_generated", "steps", String(input.stepIdx), "output.txt") : undefined;
+      if (!file || !existsSync(file)) return name === "run_command" && !input.error ? withheld : {};
+      try {
+        const text = readFileSync(file, "utf8");
+        const masked = mask(text);
+        return masked === text ? {} : { overwriteResult: masked };
       } catch (error) {
         this.log(`hook ${name}: ${(error as Error).message}`);
+        return withheld;
       }
-      return {};
     }
     return {};
   }
@@ -856,38 +1022,61 @@ export class AgyRuntime {
     binding.saw(0, "");
   }
 
-  async #forget(binding: Binding): Promise<void> {
-    await this.#dropSession(binding);
+  /**
+   * Give back what a conversation holds in this process: its turn, its AGY session in agy, its MCP endpoint. Its state
+   * on disk stays, so a later request resumes it; `forget` deletes that too.
+   */
+  async #release(binding: Binding, forget: boolean): Promise<void> {
+    const turn = binding.turn;
+    if (turn && !turn.ended && binding.process) await this.#cancel(binding, binding.process, turn, "the conversation was closed");
+    if (binding.agyId && binding.process) await binding.process.request("session/close", { sessionId: binding.agyId }).catch(() => {});
+    if (binding.agyId) this.#byAgyId.delete(binding.agyId);
+    if (binding.agyId && this.#home) rmSync(join(this.#home, "env", `${binding.agyId}.sh`), { force: true });
     if (binding.endpoint) this.#bridge?.closeEndpoint(binding.endpoint.id);
+    binding.endpoint = undefined;
+    binding.process = undefined;
+    binding.turn = undefined;
     this.#bindings.delete(binding.key);
+    if (forget && binding.file) rmSync(binding.file, { force: true });
   }
 
-  /** Cancel turns that have waited for the host far too long. */
+  /** Cancel turns that have waited for the host far too long, and give back conversations unused for long. */
   #sweep(): void {
     const now = Date.now();
-    for (const binding of this.#bindings.values()) {
+    for (const binding of [...this.#bindings.values()]) {
       const turn = binding.turn;
-      if (turn && !turn.ended && now - turn.touched > STALE_TURN_MS && binding.process) {
+      if (turn && !turn.ended && !turn.consuming && now - turn.touched > STALE_TURN_MS && binding.process) {
         void this.#cancel(binding, binding.process, turn, "no request of pi for 6 hours");
+      } else if (!turn && now - binding.lastUsed > IDLE_RELEASE_MS) {
+        void binding.locked(() => this.#release(binding, false));
       }
     }
   }
 
-  /** pi's cleanup: one conversation's session, or all of them and the agy process. */
+  /** pi's cleanup: one conversation's resources, or all of them and the agy process. */
   cleanup(sessionId?: string): void {
     if (sessionId !== undefined) {
-      // The host closed the conversation: a turn that still waits for its tools has no one to answer it.
-      for (const binding of this.#bindings.values()) {
-        const turn = binding.turn;
-        if ((binding.key === sessionId || binding.key.startsWith(`${sessionId}#`)) && turn && !turn.ended && binding.process) {
-          void this.#cancel(binding, binding.process, turn, "the host closed the conversation");
-        }
+      // The host closed the conversation: what it holds here goes; its state on disk stays for a later resume.
+      for (const binding of [...this.#bindings.values()]) {
+        if (binding.key === sessionId || binding.key.startsWith(`${sessionId}#`)) void binding.locked(() => this.#release(binding, false));
       }
       return;
     }
     this.#process?.kill();
+    this.#process = undefined;
     this.#bridge?.close();
+    this.#bridge = undefined;
     if (this.#sweeper) clearInterval(this.#sweeper);
+    this.#sweeper = undefined;
+    if (this.#home) rmSync(this.#home, { recursive: true, force: true });
+    this.#home = undefined;
+    for (const binding of this.#bindings.values()) {
+      binding.process = undefined;
+      binding.endpoint = undefined;
+      binding.turn = undefined;
+    }
+    this.#bindings.clear();
+    this.#byAgyId.clear();
   }
 }
 
@@ -902,10 +1091,10 @@ function mentions(command: string, path: string): boolean {
   return forms.some((form) => command.includes(form));
 }
 
-/** A turn's error for pi: a missing sign-in or the quota is final; a dropped connection is tried again. */
+/** A turn's error for pi: a used-up quota or a missing sign-in is final; anything else pi's retry rules judge. */
 function turnError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
-  if (/quota|resource.?exhausted|usage limit|rate limit/i.test(message) && !/temporar/i.test(message)) return new AgyError(`AGY quota exceeded: ${message}`);
+  if (QUOTA_ERROR.test(message)) return new AgyError(`AGY quota exceeded: ${message}`);
   return signInError(error);
 }
 
@@ -917,4 +1106,3 @@ function signInError(error: unknown): Error {
   }
   return error instanceof Error ? error : new Error(message);
 }
-

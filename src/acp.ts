@@ -95,15 +95,41 @@ export function creditsProblem(path = agySettingsPath()): string | undefined {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
-  } catch {
-    return undefined;
+  } catch (error) {
+    // No settings file: AGY's default, credits off. A file pi-agy cannot read could hold anything.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    return `pi-agy cannot read AGY's settings (${path}), so it cannot tell whether AI credits are off: ${(error as Error).message}`;
   }
-  // AGY writes plain JSON, but its schema allows comments; a value it cannot read here counts as on, to be safe.
-  const match = /"useG1Credits"\s*:\s*(true|false)/.exec(text);
-  if (!match) return /useG1Credits/.test(text) ? `AGY's settings (${path}) name useG1Credits, but pi-agy cannot read its value` : undefined;
-  return match[1] === "true"
-    ? `AI credits are on in AGY (useG1Credits in ${path}): when the subscription's quota runs out, AGY would spend paid credits. pi-agy does not run with them on. Turn "Use AI Credits" off in agy's /config, or set "useG1Credits": false.`
-    : undefined;
+  let settings: { useG1Credits?: unknown };
+  try {
+    settings = JSON.parse(withoutComments(text.replace(/^\uFEFF/, ""))) as { useG1Credits?: unknown };
+  } catch {
+    return `pi-agy cannot read AGY's settings (${path}), so it cannot tell whether AI credits are off`;
+  }
+  if (settings.useG1Credits === undefined || settings.useG1Credits === false) return undefined;
+  return `AI credits are on in AGY (useG1Credits in ${path}): when the subscription's quota runs out, AGY would spend paid credits. pi-agy does not run with them on. Turn "Use AI Credits" off in agy's /config, or set "useG1Credits": false.`;
+}
+
+/** JSON with comments (AGY's schema allows them) as plain JSON: // and /* *\/ outside strings go, and trailing commas. */
+function withoutComments(text: string): string {
+  let out = "";
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!;
+    if (char === '"') {
+      const end = /"(?:[^"\\]|\\.)*"/y;
+      end.lastIndex = index;
+      const string = end.exec(text)?.[0] ?? text.slice(index);
+      out += string;
+      index += string.length - 1;
+    } else if (char === "/" && text[index + 1] === "/") {
+      while (index < text.length && text[index] !== "\n") index++;
+      out += "\n";
+    } else if (char === "/" && text[index + 1] === "*") {
+      const close = text.indexOf("*/", index + 2);
+      index = close < 0 ? text.length : close + 1;
+    } else out += char;
+  }
+  return out.replace(/,(\s*[}\]])/g, "$1");
 }
 
 export interface AgyProcessOptions {
@@ -116,6 +142,8 @@ export interface AgyProcessOptions {
   handlers: AgyHandlers;
   log: (message: string) => void;
 }
+
+const START_TIMEOUT_MS = 60_000;
 
 /** One running `agy acp`. Its sessions die with it; a new one resumes them. */
 export class AgyProcess {
@@ -162,8 +190,13 @@ export class AgyProcess {
     const stop = () => this.kill();
     process.once("exit", stop);
     this.#child.once("exit", () => process.off("exit", stop));
-    this.ready = this.#initialize();
-    this.ready.catch(() => {});
+    // An agy that does not answer initialize in time is ended, not left waiting.
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new AgyError(`agy acp did not start within ${START_TIMEOUT_MS / 1000} seconds`)), START_TIMEOUT_MS);
+    });
+    this.ready = Promise.race([this.#initialize(), late]).finally(() => clearTimeout(timer));
+    this.ready.catch(() => this.kill());
   }
 
   get exited(): string | undefined {

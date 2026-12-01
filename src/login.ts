@@ -13,6 +13,7 @@ const INSTALL = process.platform === "win32" ? "irm https://antigravity.google/c
 async function install(interaction: ProviderAuthInteraction): Promise<void> {
   interaction.notify({ type: "progress", message: `Installing the Antigravity CLI with Google's script: ${INSTALL}` });
   const [command, args] = process.platform === "win32" ? ["powershell.exe", ["-NoProfile", "-Command", INSTALL]] : ["bash", ["-c", `set -o pipefail; ${INSTALL}`]];
+  interaction.signal.throwIfAborted();
   const output = await run(command, args as string[], interaction.signal);
   if (output.code !== 0) throw new Error(`The Antigravity CLI could not be installed (exit ${output.code}): ${output.text.trim().split("\n").slice(-3).join(" ")}`);
 }
@@ -30,7 +31,10 @@ function run(command: string, args: string[], signal: AbortSignal): Promise<{ co
 
 /** AGY's own sign-in: its link, then the code or the address of the page the person lands on. */
 async function signIn(command: string, interaction: ProviderAuthInteraction): Promise<void> {
+  interaction.signal.throwIfAborted();
   const child = spawn(command, ["acp", "--login"], { stdio: ["pipe", "pipe", "pipe"] });
+  const failed = new Promise<never>((_, reject) => child.on("error", (error) => reject(new Error(`AGY's sign-in could not start: ${error.message}`))));
+  failed.catch(() => {});
   const abort = () => child.kill();
   interaction.signal.addEventListener("abort", abort, { once: true });
   let text = "";
@@ -51,7 +55,7 @@ async function signIn(command: string, interaction: ProviderAuthInteraction): Pr
   child.stdout.on("data", onData);
   child.stderr.on("data", onData);
   try {
-    const code = await exited;
+    const code = await Promise.race([exited, failed]);
     if (interaction.signal.aborted) throw new Error("Sign-in cancelled");
     if (code !== 0) throw new Error(`AGY's sign-in failed: ${text.trim().split("\n").slice(-2).join(" ")}`);
   } finally {

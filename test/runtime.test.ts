@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -137,6 +137,18 @@ describe("sessions", () => {
     expect(prompt.at(-1)?.text).toBe("say two");
   });
 
+  it("answers a request without host tools, such as a summary for compaction, in a session of its own, closed after", async () => {
+    const agy = runtime();
+    const message = await answer(agy, [{ role: "system", content: "Summarize.", timestamp: 1 }, user("say summary")]);
+    expect(message.stopReason).toBe("stop");
+    // The session closes right after the answer.
+    await new Promise((done) => setTimeout(done, 300));
+    const log = events();
+    expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+    expect(log.some((entry) => entry.method === "session/close")).toBe(true);
+    expect((log.find((entry) => entry.method === "session/new")?.params as { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } })._meta?.antigravity?.systemPrompt?.append).toMatch(/your own tools for files and commands are off/);
+  });
+
   it("keeps a fork of the same session ID apart from the conversation it came from", async () => {
     const agy = runtime();
     const messages = [system(), user("say one")];
@@ -148,7 +160,8 @@ describe("sessions", () => {
 
 describe("pi-agy's hooks", () => {
   async function hook(agy: AgyRuntime, input: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const { url, token } = JSON.parse(readFileSync(join(home, "home", "hook.json"), "utf8"));
+    const run = readdirSync(join(home, "run"))[0]!;
+    const { url, token } = JSON.parse(readFileSync(join(home, "run", run, "hook.json"), "utf8"));
     const response = await fetch(url, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(input) });
     return (await response.json()) as Record<string, unknown>;
   }
