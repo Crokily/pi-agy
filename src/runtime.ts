@@ -270,9 +270,11 @@ class Binding {
     this.pendingTurn = turn;
   }
 
-  /** Whether these are the messages that went to AGY last, without an answer. */
-  sent(messages: readonly Message[]): boolean {
-    return this.pending !== undefined && this.pending.count === messages.length && this.pending.hash === (this.chain(messages).at(-1) ?? "");
+  /** Whether the messages that went to AGY last, without an answer, are these (`exactly`) or their start. */
+  sent(messages: readonly Message[], exactly: boolean): boolean {
+    const pending = this.pending;
+    if (!pending || pending.count === 0 || messages.length < pending.count || (exactly && messages.length !== pending.count)) return false;
+    return this.chain(messages)[pending.count - 1] === pending.hash;
   }
 
   save(): void {
@@ -616,8 +618,8 @@ export class AgyRuntime {
     writer.message.providerThinkingLevel = level;
 
     const tail = messages.slice(binding.count);
-    // The same messages went to AGY before and pi got no answer: after a crash AGY may have them already.
-    const again = binding.sent(messages);
+    // Messages went to AGY before and pi got no answer: after a crash AGY may have them already.
+    const again = binding.sent(messages, false);
     const note: PromptBlock[] = again ? [{ type: "text", text: "(Sent again after an interruption: this may have reached you before. If you already did what it asks, do not do it twice.)" }] : [];
     let turn: Turn;
     if (fresh) {
@@ -631,7 +633,7 @@ export class AgyRuntime {
       if (blocks.length === 0) blocks.push({ type: "text", text: "Go on." });
       if (signal?.aborted) return writer.fail("aborted", true);
       turn = this.#newTurn(binding, agy, messages, blocks);
-    } else if (askedAgain || tail.length === 0 || (again && live && binding.pendingTurn === live)) {
+    } else if (askedAgain || tail.length === 0 || (live && binding.pendingTurn === live && binding.sent(messages, true))) {
       // pi asks again for an answer it did not get, after an error or a crash: AGY has the messages already.
       if (signal?.aborted) return writer.fail("aborted", true);
       turn = live ?? this.#newTurn(binding, agy, messages, [{ type: "text", text: "The host did not get your last answer. Give it again, from where you were." }]);
@@ -645,6 +647,8 @@ export class AgyRuntime {
       if (live) {
         // The same AGY turn goes on. Results whose call still waits go back to it; anything else (new messages, and
         // results AGY no longer waits for) steers the turn first, as a person's message would.
+        // Written down first: a failed write leaves the waiting calls as they were.
+        binding.sending(messages, live);
         const claimed: [Parked, ToolResultMessage][] = [];
         for (const result of results) {
           const parked = live.parked.get(result.toolCallId);
@@ -655,8 +659,8 @@ export class AgyRuntime {
         }
         const taken = new Set(claimed.map(([parked]) => parked.id));
         const steer = promptBlocks([...results.filter((result) => !taken.has(result.toolCallId)), ...rest]);
-        binding.sending(messages, live);
         if (signal?.aborted) {
+          for (const [parked] of claimed) this.#answerCall(parked, "answered", { content: [{ type: "text", text: "Cancelled by the host." }], isError: true });
           await this.#cancel(binding, agy, live, "pi aborted the request");
           return writer.fail("aborted", true);
         }
