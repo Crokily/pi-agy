@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Windows, tested on Windows 11 with agy 1.5.21 and Pots 0.8.15:
+- pi-agy finds agy where Google's Windows install script puts it, `%LOCALAPPDATA%\agy\bin\agy.exe`. Before, `pots login` failed right after it installed agy ("agy is not in ~/.local/bin or on PATH"), and a gateway that runs as a service, with the PATH it was installed with, said agy was not installed.
+- pi-agy's hooks run on Windows. agy runs a hook's command with cmd.exe, which did not take the quoting pi-agy wrote, so every call of the host's tools failed, and on a Chinese Windows agy ended the turn.
+- AGY's commands get the host's environment for their session on Windows too (in Pots: POTS_BOT, POTS_CHILD and the bot's PATH), so `pots wake` from such a command reaches the right bot and child. PowerShell has nothing like BASH_ENV: pi-agy's hook puts the settings at the start of the command.
+- Paths the host protects are compared without case on Windows: a path with other capitals got past the check.
+- A host process that exits on Windows no longer crashes with EPERM while it deletes the folder agy acp still runs in; the folder goes at the next start.
+
 ## 0.1.1 (2026-12-02)
 
 - When Google keeps answering HTTP 429 (`RESOURCE_EXHAUSTED`) to AGY's model requests for about a minute, pi-agy stops the turn with an error that says so: the subscription's quota may be used up (`/usage` in agy shows it), or Google refused the request, as its backend does for some system prompts. The host does not retry it. Before, agy retried for many minutes and said so only in its own log, and the bot was silent.

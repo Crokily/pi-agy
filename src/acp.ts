@@ -81,19 +81,26 @@ export interface AgyHandlers {
   failedAttempt?(process: AgyProcess, attempt: FailedAttempt): void;
 }
 
+/** Google's install script for the Antigravity CLI, as its install page gives it for this system. */
+export const INSTALL = process.platform === "win32" ? "irm https://antigravity.google/cli/install.ps1 | iex" : "curl -fsSL https://antigravity.google/cli/install.sh | bash";
+
+/**
+ * Where Google's install script puts agy: ~/.local/bin/agy, and %LOCALAPPDATA%\agy\bin\agy.exe on Windows. The script
+ * adds that folder to the PATH of new terminals only, and a service keeps the PATH it was installed with.
+ */
+export function installedAgy(): string {
+  return process.platform === "win32" ? join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "agy", "bin", "agy.exe") : join(homedir(), ".local", "bin", "agy");
+}
+
 /** Where the agy command is: settings, PATH, then where Google's install script puts it. */
 export function findAgy(configured?: string): string | undefined {
   if (configured) return existsSync(configured) ? configured : undefined;
-  const names = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"];
+  const names = process.platform === "win32" ? ["agy.exe"] : ["agy"];
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     for (const name of names) if (dir && existsSync(join(dir, name))) return join(dir, name);
   }
-  const home = homedir();
-  const candidates =
-    process.platform === "win32"
-      ? [join(process.env.LOCALAPPDATA ?? join(home, "AppData", "Local"), "Programs", "agy", "agy.exe"), join(home, ".local", "bin", "agy.exe")]
-      : [join(home, ".local", "bin", "agy")];
-  return candidates.find((path) => existsSync(path));
+  const installed = installedAgy();
+  return existsSync(installed) ? installed : undefined;
 }
 
 /** AGY's settings file, where its AI credits switch (useG1Credits) lives. */

@@ -4,10 +4,8 @@
 
 import { spawn } from "node:child_process";
 import type { ProviderAuthInteraction } from "@earendil-works/pi-ai";
-import { creditsProblem, findAgy } from "./acp.ts";
+import { creditsProblem, findAgy, INSTALL, installedAgy } from "./acp.ts";
 import { listModels } from "./models.ts";
-
-const INSTALL = process.platform === "win32" ? "irm https://antigravity.google/cli/install.ps1 | iex" : "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 
 /** Run Google's install script for the Antigravity CLI. */
 async function install(interaction: ProviderAuthInteraction): Promise<void> {
@@ -81,7 +79,7 @@ export async function setUp(interaction: ProviderAuthInteraction, configured?: s
     if (answer !== "yes") throw new Error(`The Antigravity CLI is needed. Install it with: ${INSTALL}`);
     await install(interaction);
     command = findAgy(configured);
-    if (!command) throw new Error("The install script ran, but agy is not in ~/.local/bin or on PATH.");
+    if (!command) throw new Error(`The install script ran, but agy is neither at ${installedAgy()} nor on PATH.`);
   }
   interaction.notify({ type: "progress", message: "Checking AGY's sign-in…" });
   const signedIn = await listModels(command, interaction.signal).then(

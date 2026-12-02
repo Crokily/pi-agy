@@ -7,7 +7,7 @@ import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { creditsProblem } from "../src/acp.ts";
 import { FALLBACK, parseModels, toPiModel } from "../src/models.ts";
-import { AgyRuntime } from "../src/runtime.ts";
+import { AgyRuntime, powerShellEnv } from "../src/runtime.ts";
 import { chain, escapeSlash, startsWith } from "../src/transcript.ts";
 
 const fake = fileURLToPath(new URL("./fake-agy.mjs", import.meta.url));
@@ -297,6 +297,14 @@ describe("small parts", () => {
     ]);
     const neon = toPiModel(FALLBACK[0]!);
     expect(neon.thinkingLevelMap).toMatchObject({ off: null, minimal: null, low: "low", xhigh: "xhigh", max: null });
+  });
+
+  it("gives a Windows command its session's environment in PowerShell", () => {
+    const base = { Path: "C:\\Windows", POTS_HOME: "C:\\h", DISPLAY: ":0", BASH_ENV: "x" };
+    expect(powerShellEnv(base, { PATH: "C:\\h\\bin;C:\\Windows", POTS_HOME: "C:\\h", POTS_BOT: "a'b" })).toBe(
+      "Remove-Item Env:DISPLAY -ErrorAction SilentlyContinue; $env:PATH = 'C:\\h\\bin;' + $env:PATH; $env:POTS_BOT = 'a''b'; ",
+    );
+    expect(powerShellEnv(base, { Path: "C:\\Windows", POTS_HOME: "C:\\h", DISPLAY: ":0" })).toBe("");
   });
 
   it("knows the start of a conversation AGY has seen", () => {

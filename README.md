@@ -62,7 +62,7 @@ Both talk ACP to Google's harness. We measured both on the same Pots bot on Linu
 - **AGY's own tools for files and commands** (read_file, write_file, edit_file, run_command, search_web) replace the host's read, write, edit, bash, grep and find. The host's other tools (in Pots: send, react, call, task, screen, codemode) go to AGY over MCP, as `mcp_pi_<name>`. A host can turn AGY's own tools off for a conversation (`native: false`, below); its own tools then go over MCP too.
 - **One `agy acp` process** serves every conversation of the host process, each in an AGY session of its own. A conversation keeps its session across restarts (`session/resume`); a conversation that the host rewrites gets a new one with the whole history.
 - **pi-agy's hooks** (`.agents/hooks.json` in the folder `agy acp` runs in, so they apply to its sessions only): AGY's own tools may not read or change the paths the host protects; AGY's subagents, workflows, schedules and swarms are off (setting `agyAgents`); the host's masking of known secrets applies to the output of AGY's commands and file reads.
-- **The host's command environment** reaches AGY's commands through `BASH_ENV`, per session.
+- **The host's command environment** reaches AGY's commands through `BASH_ENV`, per session. On Windows, where AGY runs commands in PowerShell, pi-agy's hook puts it at the start of each command, and AGY tells the model that a hook changed the command line.
 
 ### Tool environment (for hosts)
 

@@ -30,6 +30,7 @@ import {
   creditsProblem,
   type FailedAttempt,
   findAgy,
+  INSTALL,
   offersLogFile,
   type PromptResponse,
   type SessionInfo,
@@ -336,6 +337,14 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+/**
+ * A hook's command line for the shell agy runs it with: sh, or cmd.exe on Windows. cmd.exe takes the first and the last
+ * quote off a line that starts with one, so the line starts with call.
+ */
+function hookCommand(args: readonly string[]): string {
+  return process.platform === "win32" ? `call ${args.map((arg) => `"${arg}"`).join(" ")}` : args.map(shellQuote).join(" ");
+}
+
 /** The host's tools as MCP lists them, without those AGY's own tools replace. */
 function forwarded(tools: readonly Tool[], native: readonly string[]): McpTool[] {
   return tools
@@ -367,6 +376,15 @@ function realPath(path: string, depth = 0): string {
       // Not there at all: the path as it is.
     }
     return inParent;
+  }
+}
+
+/** Delete a folder; one that is still in use (on Windows, the folder of a process that has not ended yet) stays. */
+function removeFolder(path: string): void {
+  try {
+    rmSync(path, { recursive: true, force: true });
+  } catch {
+    // Still in use: the next start deletes it.
   }
 }
 
@@ -451,7 +469,7 @@ export class AgyRuntime {
       try {
         const state = await this.#loadSettings();
         const command = findAgy(this.#settings.command);
-        if (!command) throw new AgyError("The Antigravity CLI (agy) is not installed. Install it with Google's script: curl -fsSL https://antigravity.google/cli/install.sh | bash");
+        if (!command) throw new AgyError(`The Antigravity CLI (agy) is not installed. Install it with Google's script: ${INSTALL}`);
         if (!this.#bridge) {
           const bridge = new Bridge((input) => this.#hook(input), this.log);
           await bridge.ready;
@@ -510,7 +528,7 @@ export class AgyRuntime {
     mkdirSync(runs, { recursive: true, mode: 0o700 });
     for (const entry of readdirSync(runs)) {
       const pid = Number(entry.split("-")[0]);
-      if (Number.isInteger(pid) && pid !== process.pid && !alive(pid)) rmSync(join(runs, entry), { recursive: true, force: true });
+      if (Number.isInteger(pid) && pid !== process.pid && !alive(pid)) removeFolder(join(runs, entry));
     }
     const home = join(runs, `${process.pid}-${randomBytes(4).toString("hex")}`);
     try {
@@ -521,7 +539,12 @@ export class AgyRuntime {
     }
     this.#home = home;
     this.#runs = runs;
-    const remove = () => rmSync(home, { recursive: true, force: true });
+    // agy acp runs in this folder, and Windows does not delete a folder that a running process works in: agy goes
+    // first, and what is left goes at the next start.
+    const remove = () => {
+      this.#process?.kill();
+      removeFolder(home);
+    };
     process.once("exit", remove);
     this.#removeHome = () => {
       process.off("exit", remove);
@@ -536,7 +559,7 @@ export class AgyRuntime {
     const bridge = this.#bridge!;
     writeFileSync(join(home, "hook.json"), JSON.stringify({ url: bridge.hookUrl, token: bridge.hookToken }), { mode: 0o600 });
     const hookScript = fileURLToPath(new URL("../bin/hook.mjs", import.meta.url));
-    const command = `${shellQuote(process.execPath)} ${shellQuote(hookScript)} ${shellQuote(home)}`;
+    const command = hookCommand([process.execPath, hookScript, home]);
     const handler = [{ type: "command", command, timeout: 10 }];
     const pre = [...NATIVE_FILE_TOOLS, "ask_question", `mcp_${SERVER}_.*`, ...AGY_AGENT_TOOLS].join("|");
     writeFileSync(
@@ -1152,11 +1175,14 @@ export class AgyRuntime {
       // A command is checked by what it names only: what it prints is masked after it runs.
       const command = typeof args.CommandLine === "string" ? args.CommandLine : "";
       for (const path of protect) {
-        const hit = touched.some((each) => each === path || each.startsWith(path + sep)) || (command !== "" && mentions(command, path));
+        const hit = touched.some((each) => within(each, path)) || (command !== "" && mentions(command, path));
         if (hit) return { decision: "deny", reason: `${path} is the host's: your own tools must not read or change it.` };
       }
+      // On Windows, AGY runs commands in PowerShell, which has nothing like BASH_ENV: the command itself first sets the
+      // session's environment.
+      const setup = name === "run_command" && command !== "" && process.platform === "win32" && env?.env ? powerShellEnv(this.#baseEnv, env.env) : "";
       // The host's own tools run without asking anyone, and so do these: AGY's permission prompt has no one to answer it.
-      return { decision: "auto_approve" };
+      return setup ? { decision: "auto_approve", overwrite: { CommandLine: `${setup}${command}` } } : { decision: "auto_approve" };
     }
     if (event === "PostToolUse") {
       const mask = env?.mask;
@@ -1266,15 +1292,51 @@ export class AgyRuntime {
   }
 }
 
-/** Whether a command line names a path: as it is, from ~, or from $HOME. */
+/**
+ * PowerShell statements that give a command the host's environment for its session: what differs from agy acp's own
+ * environment. Names are compared without case, as Windows does; a value that only adds to the front of agy's, as a
+ * PATH does, adds only that.
+ */
+export function powerShellEnv(base: NodeJS.ProcessEnv, env: Record<string, string>): string {
+  const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
+  const own = new Map<string, string>();
+  for (const [name, value] of Object.entries(base)) if (value !== undefined && name !== "BASH_ENV" && name !== "PI_AGY_HOST_BASH_ENV") own.set(name.toUpperCase(), value);
+  const wanted = new Map<string, [string, string]>();
+  for (const [name, value] of Object.entries(env)) wanted.set(name.toUpperCase(), [name, value]);
+  const statements: string[] = [];
+  for (const upper of own.keys()) {
+    if (!wanted.has(upper) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(upper)) statements.push(`Remove-Item Env:${upper} -ErrorAction SilentlyContinue`);
+  }
+  for (const [upper, [name, value]] of wanted) {
+    const current = own.get(upper);
+    if (current === value || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+    if (current && value.endsWith(current) && value.length > current.length) statements.push(`$env:${name} = ${quote(value.slice(0, -current.length))} + $env:${name}`);
+    else statements.push(`$env:${name} = ${quote(value)}`);
+  }
+  return statements.length > 0 ? `${statements.join("; ")}; ` : "";
+}
+
+/** Windows compares paths without case. */
+const caseless = process.platform === "win32";
+
+/** Whether a path is this one or inside it. */
+function within(path: string, folder: string): boolean {
+  const [a, b] = caseless ? [path.toLowerCase(), folder.toLowerCase()] : [path, folder];
+  return a === b || a.startsWith(b + sep);
+}
+
+/** Whether a command line names a path: as it is, from ~, or from $HOME (on Windows also with / and from $env:USERPROFILE). */
 function mentions(command: string, path: string): boolean {
   const home = homedir();
   const forms = [path];
-  if (path.startsWith(home + sep)) {
+  if (within(path, home) && path.length > home.length) {
     const rest = path.slice(home.length + 1);
     forms.push(`~/${rest}`, `$HOME/${rest}`, `\${HOME}/${rest}`);
+    if (caseless) forms.push(`~\\${rest}`, `$HOME\\${rest}`, `$env:USERPROFILE\\${rest}`, `%USERPROFILE%\\${rest}`);
   }
-  return forms.some((form) => command.includes(form));
+  if (!caseless) return forms.some((form) => command.includes(form));
+  const text = command.toLowerCase().replaceAll("/", "\\");
+  return forms.some((form) => text.includes(form.toLowerCase().replaceAll("/", "\\")));
 }
 
 /** A turn's error for pi: a used-up quota or a missing sign-in is final; anything else pi's retry rules judge. */
