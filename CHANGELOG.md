@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-12-02)
 
 Windows, tested on Windows 11 with agy 1.5.21 and Pots 0.8.15:
 - pi-agy finds agy where Google's Windows install script puts it, `%LOCALAPPDATA%\agy\bin\agy.exe`. Before, `pots login` failed right after it installed agy ("agy is not in ~/.local/bin or on PATH"), and a gateway that runs as a service, with the PATH it was installed with, said agy was not installed.
