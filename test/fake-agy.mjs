@@ -6,6 +6,9 @@
 //   native <name>             report one of AGY's own tool calls
 //   sleep <ms>
 //   fail429 <count> <ms>      fail the model request with HTTP 429 <count> times, <ms> apart, as agy's log says (--log-file)
+//   fail503 <count> <ms>      the same with HTTP 503, Google's "No capacity available"; consecutive fail lines are one
+//                             request, whose attempts go on counting
+//   notice <text>             report a failed turn as agy acp does: a message chunk "\n⚠ <text>\n"
 // Every request and notification it gets is appended to $FAKE_AGY_LOG as a JSON line.
 // FAKE_AGY_NO_LOG_FILE=1: an agy without --log-file.
 import { appendFileSync } from "node:fs";
@@ -22,11 +25,16 @@ if (logFlag >= 0 && noLogFile) {
   process.exit(1);
 }
 const agyLog = logFlag >= 0 ? process.argv[logFlag + 1] : undefined;
-const glog = (thread, text) => {
+const glog = (thread, text, source = "run.go:308") => {
   if (!agyLog) return;
   const now = new Date();
   const two = (value) => String(value).padStart(2, "0");
-  appendFileSync(agyLog, `I${two(now.getMonth() + 1)}${two(now.getDate())} ${now.toTimeString().slice(0, 8)}.000000     ${thread} run.go:308] ${text}\n`);
+  appendFileSync(agyLog, `I${two(now.getMonth() + 1)}${two(now.getDate())} ${now.toTimeString().slice(0, 8)}.000000     ${thread} ${source}] ${text}\n`);
+};
+// What agy's log says of a failed attempt, by Google's status, as agy 1.5.21–1.5.23 wrote it.
+const FAILURES = {
+  429: ["run.go:308", "transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."],
+  503: ["machine_generate.go:596", "transport error (Unavailable, HTTP 503): No capacity available for model fake-model-high on the server: UNAVAILABLE (code 503): No capacity available for model fake-model-high on the server"],
 };
 glog(1, "fake agy acp started");
 
@@ -63,15 +71,20 @@ async function mcp(session, method, params) {
 
 async function run(session, prompt, turn) {
   const text = prompt.map((block) => block.text ?? "").join("\n");
+  // agy logs a session's model requests on one thread; a request's attempts count from 1.
+  let attempt = 0;
   for (const line of text.split("\n")) {
     if (turn.cancelled) return;
     const [verb, ...rest] = line.trim().split(" ");
+    const failing = /^fail(\d{3})$/.exec(verb);
+    if (!failing) attempt = 0;
     if (verb === "say") update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: rest.join(" ") } });
+    else if (verb === "notice") update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n⚠ ${rest.join(" ")}\n` } });
     else if (verb === "sleep") await new Promise((done) => setTimeout(done, Number(rest[0])));
-    else if (verb === "fail429") {
-      const thread = 100 + Math.floor(Math.random() * 900);
-      for (let attempt = 1; attempt <= Number(rest[0]) && !turn.cancelled; attempt++) {
-        glog(thread, `Run: attempt ${attempt} failed (transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).), retrying in ${rest[1]}ms`);
+    else if (failing) {
+      const [source, error] = FAILURES[failing[1]];
+      for (let count = 0; count < Number(rest[0]) && !turn.cancelled; count++) {
+        glog(session.thread, `Run: attempt ${++attempt} failed (${error}), retrying in ${rest[1]}ms`, source);
         await new Promise((done) => setTimeout(done, Number(rest[1])));
       }
     }
@@ -96,13 +109,13 @@ rl.on("line", async (line) => {
       return reply({ protocolVersion: 1, agentInfo: { name: "fake", version: "0.0.1" }, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } } });
     case "session/new": {
       const id = `fake-${nextSession++}`;
-      sessions.set(id, { id, mcp: message.params.mcpServers, turn: undefined });
+      sessions.set(id, { id, mcp: message.params.mcpServers, turn: undefined, thread: 100 + nextSession });
       return reply({ sessionId: id, models: { availableModels: models }, configOptions: config() });
     }
     case "session/resume": {
       const id = message.params.sessionId;
       if (!id.startsWith("fake-")) return send({ id: message.id, error: { code: -32002, message: "not found" } });
-      sessions.set(id, { id, mcp: message.params.mcpServers, turn: undefined });
+      sessions.set(id, { id, mcp: message.params.mcpServers, turn: undefined, thread: 500 + Math.floor(Math.random() * 400) });
       return reply({ configOptions: config() });
     }
     case "session/set_config_option":

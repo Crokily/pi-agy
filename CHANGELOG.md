@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- When Google keeps answering an AGY model request with HTTP 503 (`UNAVAILABLE`, "No capacity available for model …") or another server error for about a minute, pi-agy stops the turn, as it does for HTTP 429, with an error that names Google's answer; the host's retry rules decide when to try again (pi retries a 503 a few times). Before, `agy` made 9 attempts in about 2.5 minutes, each sending the whole request again, and said so only in its log.
+- A turn that `agy acp` reports as failed is an error for the host, not the model's answer. `agy acp` ends such a turn as if the model had answered, with the error as its last words (`\n⚠ <error>\n`), for example after its retries of a 503 end. Before, pi-agy gave those words to the host as the answer: in Pots the run ended as answered, and the bot was silent. A used-up quota ("Individual quota reached") is final; anything else the host's retry rules judge.
+
 ## 0.1.2 (2026-12-02)
 
 Windows, tested on Windows 11 with agy 1.5.21 and Pots 0.8.15:
