@@ -192,6 +192,10 @@ const START_TIMEOUT_MS = 60_000;
 const LOG_POLL_MS = 500;
 /** A line of agy's log on a failed attempt: I1202 08:14:07.806013     519 run.go:308] Run: attempt 1 failed (…), retrying in 4s */
 const FAILED_ATTEMPT = /^[IWEF]\d{4} [\d:.]+\s+(\d+) [^\]]*\] Run: attempt (\d+) failed \((.*)\), retrying in /;
+/** A line of agy's log on an error it reports: E1204 14:44:39.169616     142 errorreport.go:282] agent executor error: … */
+const ERROR_REPORT = /^E\d{4} [\d:.]+\s+\d+ errorreport\.go:\d+\] (.*)$/;
+/** How many of agy's newest error reports pi-agy keeps. */
+const ERRORS_KEPT = 50;
 
 /** One running `agy acp`. Its sessions die with it; a new one resumes them. */
 export class AgyProcess {
@@ -203,6 +207,8 @@ export class AgyProcess {
   #inFlight = 0;
   /** agy's log, and how far pi-agy has read it. */
   readonly #log: { file: string; offset: number; decoder: StringDecoder; rest: string; timer?: NodeJS.Timeout } | undefined;
+  /** The newest errors agy's log reported, and when pi-agy read them. */
+  readonly #errors: { at: number; text: string }[] = [];
   readonly ready: Promise<{ version: string; appendSystemPrompt: boolean; resume: boolean; close: boolean }>;
 
   constructor(options: AgyProcessOptions) {
@@ -314,7 +320,14 @@ export class AgyProcess {
     }
   }
 
-  /** What agy's log gained: its failed attempts go to the handler. */
+  /** The errors agy's log reported since a time, the log read up to now. Undefined without a log. */
+  errorsSince(since: number): string[] | undefined {
+    if (!this.#log) return undefined;
+    this.#readLog();
+    return this.#errors.filter((each) => each.at >= since).map((each) => each.text);
+  }
+
+  /** What agy's log gained: its failed attempts go to the handler; its error reports are kept. */
   #readLog(): void {
     const log = this.#log!;
     let text = "";
@@ -343,6 +356,11 @@ export class AgyProcess {
     for (const line of lines) {
       const match = FAILED_ATTEMPT.exec(line);
       if (match) this.#handlers.failedAttempt?.(this, { thread: match[1]!, attempt: Number(match[2]), error: match[3]! });
+      const reported = ERROR_REPORT.exec(line);
+      if (reported) {
+        this.#errors.push({ at: Date.now(), text: reported[1]! });
+        if (this.#errors.length > ERRORS_KEPT) this.#errors.shift();
+      }
     }
   }
 

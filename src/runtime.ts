@@ -84,15 +84,27 @@ const NOTE_INPUT = 300;
 const NOTE_OUTPUT = 400;
 /** AGY's notice, instead of an error, when the subscription's quota is used up. */
 const QUOTA_NOTICE = /^\s*Usage Limit Reached\s*\n+\s*You have reached your current quota/;
-const QUOTA_ERROR = /exhausted your quota|reached your current quota|Usage Limit Reached/i;
+const QUOTA_ERROR = /exhausted your quota|reached your current quota|Usage Limit Reached|Individual quota reached|exhausted your capacity/i;
 /**
- * How long agy may keep getting HTTP 429 for a model request before pi-agy stops the turn. agy retries a 429 for many
- * minutes and tells no one but its log; Google answers 429 when the quota is used up, and also when it refuses a request.
+ * How agy acp reports that a turn failed: one message chunk "\n⚠ <error>\n", and the turn ends as if it had answered.
+ * A failed model request does so after agy's own retries, such as 9 attempts in about 2.5 minutes for HTTP 503.
  */
-const LIMIT_429_MS = 60_000;
-const HTTP_429 = /\b429\b|RESOURCE_EXHAUSTED|ResourceExhausted/;
+const AGY_NOTICE = /^\n⚠ ([\s\S]+)\n$/;
+/**
+ * How long agy may keep retrying a model request that Google answers with HTTP 429 or a server error (5xx) before
+ * pi-agy stops the turn. agy tells no one but its log, and each attempt sends the whole request again. It retries a 429
+ * for many minutes; Google answers 429 when the quota is used up, and also when it refuses a request. It retries a 503
+ * ("No capacity available for model …") 9 times in about 2.5 minutes.
+ */
+const RETRY_LIMIT_MS = 60_000;
+/** Google's HTTP status in agy's words for a failed attempt: "(…, HTTP 503): …", "(code 503)", "Error 503, Message: …". */
+const HTTP_STATUS = /\bHTTP (\d{3})\b|\(code (\d{3})\)|\bError (\d{3}),/;
 /** What AGY sends while its model works: news of a turn. */
 const NEWS = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"]);
+/** How long before AGY's report of a failed turn agy's log may have reported the error. */
+const REPORT_LOGGED_MS = 30_000;
+/** How long pi-agy waits for agy's log to report the error of AGY's report of a failed turn. */
+const REPORT_WAIT_MS = 1_000;
 
 type TurnEvent =
   | { kind: "text"; text: string }
@@ -100,7 +112,7 @@ type TurnEvent =
   | { kind: "native"; text: string }
   | { kind: "call"; call: Parked }
   | { kind: "end"; response: PromptResponse }
-  | { kind: "error"; error: Error };
+  | { kind: "error"; error: Error; response?: PromptResponse };
 
 /**
  * A call of the host's tools that AGY made. parked: it waits for pi's result; claimed: its result is on its way;
@@ -180,14 +192,18 @@ class Turn {
   heard = Date.now();
   /** Why pi-agy stopped the turn: its end is this error. */
   failure: Error | undefined;
+  /** A message chunk in the form of AGY's report of a failed turn, and when it came: the report if the turn ends after it. */
+  notice: { text: string; at: number } | undefined;
   readonly natives = new Map<string, NativeCall>();
 }
 
-/** The failed attempts of one model request that agy retries, as its log tells. */
+/** The failed attempts of one model request that agy retries, as its log tells, with the same kind of answer. */
 interface Retries {
   first: number;
   last: number;
   attempts: number;
+  /** Google's HTTP status of the newest one. */
+  status: number;
   error: string;
   stopped: boolean;
 }
@@ -402,8 +418,8 @@ export interface RuntimeOptions {
   log?: (message: string) => void;
   /** For tests: how long a host tool call parks before AGY hears that it still runs. */
   parkLimitMs?: number;
-  /** For tests: how long agy may keep getting HTTP 429 before the turn stops. */
-  limit429Ms?: number;
+  /** For tests: how long agy may keep retrying a model request that Google answers with 429 or 5xx before the turn stops. */
+  retryLimitMs?: number;
 }
 
 export class AgyRuntime {
@@ -424,14 +440,14 @@ export class AgyRuntime {
   /** The model requests that agy retries now, by their thread in its log. */
   readonly #retries = new Map<string, Retries>();
   readonly #parkLimitMs: number;
-  readonly #limit429Ms: number;
+  readonly #retryLimitMs: number;
   readonly log: (message: string) => void;
 
   constructor(options: RuntimeOptions | ((message: string) => void) = {}) {
     const resolved = typeof options === "function" ? { log: options } : options;
     this.log = resolved.log ?? ((message) => process.env.PI_AGY_DEBUG && console.error(`[pi-agy] ${message}`));
     this.#parkLimitMs = resolved.parkLimitMs ?? PARK_LIMIT_MS;
-    this.#limit429Ms = resolved.limit429Ms ?? LIMIT_429_MS;
+    this.#retryLimitMs = resolved.retryLimitMs ?? RETRY_LIMIT_MS;
   }
 
   /** The agy command, when agy is installed. */
@@ -839,31 +855,70 @@ export class AgyRuntime {
       (response) => {
         if (seq !== turn.seq || turn.ended) return;
         turn.ended = true;
-        turn.events.push(turn.failure ? { kind: "error", error: turn.failure } : { kind: "end", response });
+        const notice = turn.notice;
+        turn.notice = undefined;
+        if (turn.failure) return turn.events.push({ kind: "error", error: turn.failure });
+        const answered = () => {
+          if (notice) turn.events.push({ kind: "text", text: notice.text });
+          turn.events.push({ kind: "end", response });
+        };
+        if (!notice || response.stopReason !== "end_turn") return answered();
+        // AGY reports a failed turn as its last words and ends it as answered: for pi it is the error it is, which pi's
+        // retry rules judge; a used-up quota is final. The model's own words of that form are not in agy's log as an error.
+        void this.#reported(agy, notice).then((error) => {
+          if (error === undefined) return answered();
+          turn.events.push({ kind: "error", error: turnError(new AgyError(`AGY ended the turn with an error: ${error}`)), response });
+        });
       },
       (error: unknown) => {
         if (seq !== turn.seq || turn.ended) return;
         turn.ended = true;
+        if (turn.notice) turn.events.push({ kind: "text", text: turn.notice.text });
+        turn.notice = undefined;
         turn.events.push({ kind: "error", error: turn.failure ?? turnError(error) });
       },
     );
   }
 
   /**
-   * agy's log: a model request failed, and agy tries it again. When it keeps getting HTTP 429 for LIMIT_429_MS, the turn
-   * that waits for that request stops with an error that pi does not retry, so the person hears of it.
+   * The error of AGY's report of a failed turn, when agy's log reported it too, or there is no log to ask: agy reports
+   * the error in its log as it ends the turn (an "agent executor error", or the report's own words). Undefined when the
+   * log has no such error: the words were the model's.
+   */
+  async #reported(agy: AgyProcess, notice: { text: string; at: number }): Promise<string | undefined> {
+    const error = AGY_NOTICE.exec(notice.text)![1]!.trim();
+    for (let waited = 0; ; waited += 100) {
+      const logged = agy.errorsSince(notice.at - REPORT_LOGGED_MS);
+      if (logged === undefined || logged.some((text) => text.startsWith("agent executor error") || text.includes(error) || error.includes(text))) return error;
+      if (waited >= REPORT_WAIT_MS) return undefined;
+      await new Promise((done) => setTimeout(done, 100));
+    }
+  }
+
+  /**
+   * agy's log: a model request failed, and agy tries it again. When Google keeps answering it with HTTP 429, or with a
+   * server error (5xx), for RETRY_LIMIT_MS, the turn that waits for that request stops with an error, so the person hears
+   * of it and the host's own retry rules decide what comes next: pi does not retry the 429, a quota or a refusal, and
+   * judges a 5xx as it judges any provider's.
    */
   #failedAttempt(agy: AgyProcess, { thread, attempt, error }: FailedAttempt): void {
-    if (agy !== this.#process || !HTTP_429.test(error)) return;
+    if (agy !== this.#process) return;
+    const status = httpStatus(error);
+    if (status === undefined || (status !== 429 && (status < 500 || status > 599))) {
+      // Another failure, such as a network error, breaks Google's run of answers: the next one starts again.
+      this.#retries.delete(thread);
+      return;
+    }
     const now = Date.now();
-    for (const [key, each] of this.#retries) if (now - each.last > 10 * this.#limit429Ms) this.#retries.delete(key);
+    for (const [key, each] of this.#retries) if (now - each.last > 10 * this.#retryLimitMs) this.#retries.delete(key);
     let retries = this.#retries.get(thread);
-    if (!retries || attempt <= retries.attempts) {
-      retries = { first: now, last: now, attempts: attempt, error, stopped: false };
+    // A new request starts again at attempt 1; a request whose answer changes from 429 to 5xx, or back, starts again too.
+    if (!retries || attempt <= retries.attempts || (retries.status === 429) !== (status === 429)) {
+      retries = { first: now, last: now, attempts: attempt, status, error, stopped: false };
       this.#retries.set(thread, retries);
     }
-    Object.assign(retries, { last: now, attempts: attempt, error });
-    if (retries.stopped || now - retries.first < this.#limit429Ms) return;
+    Object.assign(retries, { last: now, attempts: attempt, status, error });
+    if (retries.stopped || now - retries.first < this.#retryLimitMs) return;
     // The log does not name the session. The request is a turn's that waits for AGY's model and has heard nothing from it
     // since the attempts began; a turn sends a request right after its last news, so of several, the one heard from last.
     let stuck: { binding: Binding; turn: Turn } | undefined;
@@ -875,12 +930,17 @@ export class AgyRuntime {
     if (!stuck) return;
     retries.stopped = true;
     const seconds = Math.round((now - retries.first) / 1000);
-    // "quota exceeded" is how pi knows not to retry it: a retry would get the same answer.
-    const failure = new AgyError(
-      `Google answered HTTP 429 (RESOURCE_EXHAUSTED) to AGY's model requests for ${seconds} s (${retries.attempts} attempts), so pi-agy stopped the turn: quota exceeded, or request refused. ` +
-        `Either the Google AI subscription's quota is used up (/usage in agy shows it), or Google refused this request, as its backend does for some system prompts.` +
-        `${agy.logFile ? ` agy's log: ${agy.logFile}` : ""}`,
-    );
+    const log = agy.logFile ? ` agy's log: ${agy.logFile}` : "";
+    // "quota exceeded" is how pi knows not to retry a 429: a retry would get the same answer.
+    const failure =
+      status === 429
+        ? new AgyError(
+            `Google answered HTTP 429 (RESOURCE_EXHAUSTED) to AGY's model requests for ${seconds} s (${retries.attempts} attempts), so pi-agy stopped the turn: quota exceeded, or request refused. ` +
+              `Either the Google AI subscription's quota is used up (/usage in agy shows it), or Google refused this request, as its backend does for some system prompts.${log}`,
+          )
+        : new AgyError(
+            `Google answered HTTP ${status}, a server error, to AGY's model requests for ${seconds} s (${retries.attempts} attempts), so pi-agy stopped the turn. Google's answer: ${error.slice(0, 600)}.${log}`,
+          );
     this.#stop(stuck.binding, agy, stuck.turn, failure);
   }
 
@@ -980,6 +1040,19 @@ export class AgyRuntime {
     // Calls of a turn that ended before pi took them: AGY heard "still running" and waits for their results as messages.
     const calls: Parked[] = [...leftover];
     turn.consuming = true;
+    // The turn's usage, as AGY's end of it tells.
+    const used = (response: PromptResponse) => {
+      const usage = response.usage ?? {};
+      writer.usage({
+        // AGY's inputTokens leave out what its cache served.
+        input: usage.inputTokens ?? 0,
+        cacheRead: usage.cachedReadTokens ?? 0,
+        cacheWrite: usage.cachedWriteTokens ?? 0,
+        output: usage.outputTokens ?? 0,
+        ...(usage.thoughtTokens !== undefined ? { reasoning: usage.thoughtTokens } : {}),
+        totalTokens: binding.used || usage.totalTokens || 0,
+      });
+    };
     // What AGY saw, with this answer: recorded before pi hears of it.
     const done = (reason: "stop" | "toolUse" | "length") => {
       binding.saw(messages.length + 1, extend(binding.chain(messages).at(-1) ?? "", writer.message), messages);
@@ -1022,19 +1095,11 @@ export class AgyRuntime {
             break;
           case "error":
             if (binding.turn === turn) binding.turn = undefined;
+            if (event.response) used(event.response);
             return writer.fail(event.error);
           case "end": {
             if (binding.turn === turn) binding.turn = undefined;
-            const usage = event.response.usage ?? {};
-            writer.usage({
-              // AGY's inputTokens leave out what its cache served.
-              input: usage.inputTokens ?? 0,
-              cacheRead: usage.cachedReadTokens ?? 0,
-              cacheWrite: usage.cachedWriteTokens ?? 0,
-              output: usage.outputTokens ?? 0,
-              ...(usage.thoughtTokens !== undefined ? { reasoning: usage.thoughtTokens } : {}),
-              totalTokens: binding.used || usage.totalTokens || 0,
-            });
+            used(event.response);
             const reason = event.response.stopReason;
             if (reason === "cancelled") return writer.fail("The AGY turn was cancelled", true);
             if (reason === "refusal") return writer.fail(new AgyError("AGY refused to answer (refusal)"));
@@ -1067,9 +1132,17 @@ export class AgyRuntime {
     const turn = binding.turn;
     if (!turn || turn.ended) return;
     if (NEWS.has(update.sessionUpdate)) turn.heard = Date.now();
+    if (turn.notice && update.sessionUpdate !== "tool_call_update" && NEWS.has(update.sessionUpdate)) {
+      // The model went on after a chunk in the form of AGY's report of a failed turn: it was the model's text.
+      turn.events.push({ kind: "text", text: turn.notice.text });
+      turn.notice = undefined;
+    }
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
-        if (update.content?.type === "text" && update.content.text) turn.events.push({ kind: "text", text: update.content.text });
+        if (update.content?.type === "text" && update.content.text) {
+          if (AGY_NOTICE.test(update.content.text)) turn.notice = { text: update.content.text, at: Date.now() };
+          else turn.events.push({ kind: "text", text: update.content.text });
+        }
         return;
       case "agent_thought_chunk":
         if (update.content?.type === "text" && update.content.text) turn.events.push({ kind: "thought", text: update.content.text });
@@ -1337,6 +1410,15 @@ function mentions(command: string, path: string): boolean {
   if (!caseless) return forms.some((form) => command.includes(form));
   const text = command.toLowerCase().replaceAll("/", "\\");
   return forms.some((form) => text.includes(form.toLowerCase().replaceAll("/", "\\")));
+}
+
+/** Google's HTTP status in agy's words for a failed model request, when they name one. */
+export function httpStatus(error: string): number | undefined {
+  const found = HTTP_STATUS.exec(error);
+  if (found) return Number(found[1] ?? found[2] ?? found[3]);
+  if (/RESOURCE_EXHAUSTED|ResourceExhausted/.test(error)) return 429;
+  if (/\bUNAVAILABLE\b|\(Unavailable\b/.test(error)) return 503;
+  return undefined;
 }
 
 /** A turn's error for pi: a used-up quota or a missing sign-in is final; anything else pi's retry rules judge. */

@@ -7,7 +7,7 @@ import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { creditsProblem } from "../src/acp.ts";
 import { FALLBACK, parseModels, toPiModel } from "../src/models.ts";
-import { AgyRuntime, powerShellEnv } from "../src/runtime.ts";
+import { AgyRuntime, httpStatus, powerShellEnv } from "../src/runtime.ts";
 import { chain, escapeSlash, startsWith } from "../src/transcript.ts";
 
 const fake = fileURLToPath(new URL("./fake-agy.mjs", import.meta.url));
@@ -22,7 +22,7 @@ let logFile: string;
 let runtimes: AgyRuntime[] = [];
 const realHome = process.env.HOME;
 
-function runtime(options: { limit429Ms?: number } = {}): AgyRuntime {
+function runtime(options: { retryLimitMs?: number } = {}): AgyRuntime {
   const created = new AgyRuntime({ log: () => {}, ...options });
   runtimes.push(created);
   return created;
@@ -189,7 +189,7 @@ describe("sessions", () => {
 
 describe("Google's HTTP 429", () => {
   it("stops a turn whose model request agy keeps retrying on HTTP 429, with an error pi does not retry", async () => {
-    const agy = runtime({ limit429Ms: 1_000 });
+    const agy = runtime({ retryLimitMs: 1_000 });
     const message = await answer(agy, [system(), user("fail429 40 200\nsay late")]);
     expect(message.stopReason).toBe("error");
     expect(message.errorMessage).toMatch(/HTTP 429/);
@@ -204,14 +204,14 @@ describe("Google's HTTP 429", () => {
   });
 
   it("lets a turn be when agy's retries end in an answer", async () => {
-    const agy = runtime({ limit429Ms: 1_000 });
+    const agy = runtime({ retryLimitMs: 1_000 });
     const message = await answer(agy, [system(), user("fail429 3 200\nsay fine")]);
     expect(message.stopReason).toBe("stop");
     expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "fine" }));
   });
 
   it("stops the turn whose request gets the 429s, not another turn that waits for the model meanwhile", async () => {
-    const agy = runtime({ limit429Ms: 1_000 });
+    const agy = runtime({ retryLimitMs: 1_000 });
     const quiet = answer(agy, [system(), user("sleep 2500\nsay done")], { sessionId: "quiet" });
     await new Promise((done) => setTimeout(done, 300));
     const refused = await answer(agy, [system(), user("fail429 40 200\nsay late")], { sessionId: "refused" });
@@ -223,9 +223,127 @@ describe("Google's HTTP 429", () => {
 
   it("runs an agy without --log-file as before", async () => {
     process.env.FAKE_AGY_NO_LOG_FILE = "1";
-    const message = await answer(runtime({ limit429Ms: 1_000 }), [system(), user("say hi")]);
+    const message = await answer(runtime({ retryLimitMs: 1_000 }), [system(), user("say hi")]);
     expect(message.stopReason).toBe("stop");
     expect(existsSync(join(home, ".gemini", "antigravity-cli", "log"))).toBe(false);
+  });
+});
+
+describe("Google's HTTP 503 and other server errors", () => {
+  it("stops a turn whose model request agy keeps retrying on HTTP 503, with Google's answer, for pi's retry rules", async () => {
+    const agy = runtime({ retryLimitMs: 1_000 });
+    const message = await answer(agy, [system(), user("say working\nfail503 40 200\nsay late")]);
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toMatch(/^Google answered HTTP 503, a server error, to AGY's model requests for \d+ s \(\d+ attempts\), so pi-agy stopped the turn/);
+    expect(message.errorMessage).toContain("No capacity available for model fake-model-high on the server");
+    expect(message.errorMessage).not.toMatch(/quota/i);
+    // A 503 is Google's state now, not this request's fault: pi's rules let the host try again later.
+    expect(isRetryableAssistantError(message)).toBe(true);
+    expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "working" }));
+    expect(message.content).not.toContainEqual(expect.objectContaining({ type: "text", text: "late" }));
+    expect(events().some((entry) => entry.method === "session/cancel")).toBe(true);
+    expect(message.errorMessage).toContain(readdirSync(join(home, ".gemini", "antigravity-cli", "log"))[0]);
+  });
+
+  it("lets a turn be when agy's retries end in an answer", async () => {
+    const message = await answer(runtime({ retryLimitMs: 1_000 }), [system(), user("fail503 3 200\nsay fine")]);
+    expect(message.stopReason).toBe("stop");
+    expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "fine" }));
+  });
+
+  // In these, each run of one answer spans 1 s of attempts, read up to 0.5 s late: under the limit of 2 s. Counted
+  // together, they would pass it.
+  it("counts the time of one request's 503s and 429s apart", async () => {
+    const message = await answer(runtime({ retryLimitMs: 2_000 }), [system(), user("fail503 3 500\nfail429 3 500\nsay fine")]);
+    expect(message.stopReason).toBe("stop");
+  });
+
+  it("counts each request of a session on its own", async () => {
+    // Two requests of one session on one thread of agy's log, with no news between them: the second starts again at attempt 1.
+    const message = await answer(runtime({ retryLimitMs: 2_000 }), [system(), user("fail503 3 500\nsleep 1\nfail503 3 500\nsay fine")]);
+    expect(message.stopReason).toBe("stop");
+  });
+
+  it("starts the count again after another failure, such as a network error", async () => {
+    const message = await answer(runtime({ retryLimitMs: 2_000 }), [system(), user("fail429 3 500\nfail000 3 500\nfail429 3 500\nsay fine")]);
+    expect(message.stopReason).toBe("stop");
+  });
+
+  it("gives a server error that pi knows by no number to pi's retry rules too", async () => {
+    const message = await answer(runtime({ retryLimitMs: 1_000 }), [system(), user("fail507 40 200\nsay late")]);
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toMatch(/^Google answered HTTP 507, a server error/);
+    expect(isRetryableAssistantError(message)).toBe(true);
+  });
+
+  it("reads Google's status in agy's words", () => {
+    expect(httpStatus("transport error (Unavailable, HTTP 503): No capacity available for model m on the server: UNAVAILABLE (code 503): No capacity")).toBe(503);
+    expect(httpStatus("Error 503, Message: No capacity available for model m on the server, Status: UNAVAILABLE, Details: []")).toBe(503);
+    expect(httpStatus("transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).")).toBe(429);
+    expect(httpStatus("RESOURCE_EXHAUSTED: Resource has been exhausted")).toBe(429);
+    expect(httpStatus("INTERNAL (code 500): Internal error encountered.")).toBe(500);
+    expect(httpStatus("read tcp 10.0.0.2:51234->142.250.1.1:443: read: connection reset by peer")).toBeUndefined();
+  });
+});
+
+describe("AGY's report of a failed turn", () => {
+  it("is the request's error, not the model's answer", async () => {
+    const message = await answer(runtime(), [
+      system(),
+      user("say working\nnotice agent executor error: generating and executing: Error 503, Message: No capacity available for model fake on the server, Status: UNAVAILABLE, Details: []"),
+    ]);
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toBe(
+      "AGY ended the turn with an error: agent executor error: generating and executing: Error 503, Message: No capacity available for model fake on the server, Status: UNAVAILABLE, Details: []",
+    );
+    expect(isRetryableAssistantError(message)).toBe(true);
+    expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "working" }));
+    expect(JSON.stringify(message.content)).not.toContain("⚠");
+    expect(message.usage.output).toBe(5);
+  });
+
+  it("is an error by its form alone when agy has no log to ask", async () => {
+    process.env.FAKE_AGY_NO_LOG_FILE = "1";
+    const message = await answer(runtime(), [system(), user("notice failed to construct executor: plan model not specified; you must specify a valid model")]);
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toBe("AGY ended the turn with an error: failed to construct executor: plan model not specified; you must specify a valid model");
+  });
+
+  it("is the model's text when agy's log has no such error", async () => {
+    const message = await answer(runtime(), [system(), user("say Done.\nwarn Back up your files first.")]);
+    expect(message.stopReason).toBe("stop");
+    const text = message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+    expect(text).toBe("Done.\n⚠ Back up your files first.\n");
+  });
+
+  it("is the model's text when the turn ends for another reason", async () => {
+    const message = await answer(runtime(), [system(), user("notice careful\nstopreason max_tokens")]);
+    expect(message.stopReason).toBe("length");
+    expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "\n⚠ careful\n" }));
+  });
+
+  it("keeps a used-up quota final", async () => {
+    const message = await answer(runtime(), [system(), user("notice Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h33m33s.")]);
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toMatch(/^AGY quota exceeded: .*Individual quota reached/);
+    expect(isRetryableAssistantError(message)).toBe(false);
+  });
+
+  it("is the model's text when more follows it", async () => {
+    const message = await answer(runtime(), [system(), user("notice careful\nsay done")]);
+    expect(message.stopReason).toBe("stop");
+    const text = message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+    expect(text).toBe("\n⚠ careful\ndone");
+  });
+
+  it("ends the request that brings a tool's result when the turn then fails", async () => {
+    const agy = runtime();
+    const first = await answer(agy, [system(), user('call send {"to":"x","text":"hi"}\nnotice NOT_FOUND (code 404): Requested entity was not found.')]);
+    expect(first.stopReason).toBe("toolUse");
+    await new Promise((done) => setTimeout(done, 300));
+    const next = await answer(agy, [system(), user('call send {"to":"x","text":"hi"}\nnotice NOT_FOUND (code 404): Requested entity was not found.'), first, ...resultFor(first, "sent")]);
+    expect(next.stopReason).toBe("error");
+    expect(next.errorMessage).toContain("NOT_FOUND (code 404)");
   });
 });
 
