@@ -6,9 +6,12 @@
 //   native <name>             report one of AGY's own tool calls
 //   sleep <ms>
 //   fail429 <count> <ms>      fail the model request with HTTP 429 <count> times, <ms> apart, as agy's log says (--log-file)
-//   fail503 <count> <ms>      the same with HTTP 503, Google's "No capacity available"; consecutive fail lines are one
-//                             request, whose attempts go on counting
-//   notice <text>             report a failed turn as agy acp does: a message chunk "\n⚠ <text>\n"
+//   fail<status> <count> <ms> the same with another HTTP status, such as 503, Google's "No capacity available"; fail000:
+//                             a network error. Consecutive fail lines are one request, whose attempts go on counting.
+//   notice <text>             report a failed turn as agy acp does: the error in agy's log, and a message chunk
+//                             "\n⚠ <text>\n"
+//   warn <text>               the model's own words in that form, not in the log
+//   stopreason <reason>       end the turn with this stopReason instead of end_turn
 // Every request and notification it gets is appended to $FAKE_AGY_LOG as a JSON line.
 // FAKE_AGY_NO_LOG_FILE=1: an agy without --log-file.
 import { appendFileSync } from "node:fs";
@@ -25,17 +28,19 @@ if (logFlag >= 0 && noLogFile) {
   process.exit(1);
 }
 const agyLog = logFlag >= 0 ? process.argv[logFlag + 1] : undefined;
-const glog = (thread, text, source = "run.go:308") => {
+const glog = (thread, text, source = "run.go:308", level = "I") => {
   if (!agyLog) return;
   const now = new Date();
   const two = (value) => String(value).padStart(2, "0");
-  appendFileSync(agyLog, `I${two(now.getMonth() + 1)}${two(now.getDate())} ${now.toTimeString().slice(0, 8)}.000000     ${thread} ${source}] ${text}\n`);
+  appendFileSync(agyLog, `${level}${two(now.getMonth() + 1)}${two(now.getDate())} ${now.toTimeString().slice(0, 8)}.000000     ${thread} ${source}] ${text}\n`);
 };
 // What agy's log says of a failed attempt, by Google's status, as agy 1.5.21–1.5.23 wrote it.
 const FAILURES = {
   429: ["run.go:308", "transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."],
   503: ["machine_generate.go:596", "transport error (Unavailable, HTTP 503): No capacity available for model fake-model-high on the server: UNAVAILABLE (code 503): No capacity available for model fake-model-high on the server"],
+  "000": ["machine_generate.go:596", 'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": read tcp 10.0.0.2:51234->142.250.1.1:443: read: connection reset by peer'],
 };
+const failure = (status) => FAILURES[status] ?? ["machine_generate.go:596", `transport error (Unknown, HTTP ${status}): status ${status}: UNKNOWN (code ${status})`];
 glog(1, "fake agy acp started");
 
 const log = (entry) => process.env.FAKE_AGY_LOG && appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify(entry)}\n`);
@@ -79,10 +84,13 @@ async function run(session, prompt, turn) {
     const failing = /^fail(\d{3})$/.exec(verb);
     if (!failing) attempt = 0;
     if (verb === "say") update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: rest.join(" ") } });
-    else if (verb === "notice") update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n⚠ ${rest.join(" ")}\n` } });
+    else if (verb === "notice" || verb === "warn") {
+      if (verb === "notice") glog(session.thread, rest.join(" "), "errorreport.go:282", "E");
+      update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n⚠ ${rest.join(" ")}\n` } });
+    } else if (verb === "stopreason") turn.stopReason = rest[0];
     else if (verb === "sleep") await new Promise((done) => setTimeout(done, Number(rest[0])));
     else if (failing) {
-      const [source, error] = FAILURES[failing[1]];
+      const [source, error] = failure(failing[1]);
       for (let count = 0; count < Number(rest[0]) && !turn.cancelled; count++) {
         glog(session.thread, `Run: attempt ${++attempt} failed (${error}), retrying in ${rest[1]}ms`, source);
         await new Promise((done) => setTimeout(done, Number(rest[1])));
@@ -145,7 +153,7 @@ rl.on("line", async (line) => {
       turn.done = true;
       if (turn.steered) return;
       update(session.id, { sessionUpdate: "usage_update", used: 1234, size: 100000 });
-      return send({ id: message.id, result: { stopReason: turn.cancelled ? "cancelled" : "end_turn", usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 100 } } });
+      return send({ id: message.id, result: { stopReason: turn.cancelled ? "cancelled" : (turn.stopReason ?? "end_turn"), usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 100 } } });
     }
     default:
       if (message.id !== undefined) send({ id: message.id, error: { code: -32601, message: "unknown" } });

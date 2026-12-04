@@ -101,6 +101,10 @@ const RETRY_LIMIT_MS = 60_000;
 const HTTP_STATUS = /\bHTTP (\d{3})\b|\(code (\d{3})\)|\bError (\d{3}),/;
 /** What AGY sends while its model works: news of a turn. */
 const NEWS = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"]);
+/** How long before AGY's report of a failed turn agy's log may have reported the error. */
+const REPORT_LOGGED_MS = 30_000;
+/** How long pi-agy waits for agy's log to report the error of AGY's report of a failed turn. */
+const REPORT_WAIT_MS = 1_000;
 
 type TurnEvent =
   | { kind: "text"; text: string }
@@ -108,7 +112,7 @@ type TurnEvent =
   | { kind: "native"; text: string }
   | { kind: "call"; call: Parked }
   | { kind: "end"; response: PromptResponse }
-  | { kind: "error"; error: Error };
+  | { kind: "error"; error: Error; response?: PromptResponse };
 
 /**
  * A call of the host's tools that AGY made. parked: it waits for pi's result; claimed: its result is on its way;
@@ -188,8 +192,8 @@ class Turn {
   heard = Date.now();
   /** Why pi-agy stopped the turn: its end is this error. */
   failure: Error | undefined;
-  /** A message chunk in the form of AGY's report of a failed turn: it is that report if the turn ends after it. */
-  notice: string | undefined;
+  /** A message chunk in the form of AGY's report of a failed turn, and when it came: the report if the turn ends after it. */
+  notice: { text: string; at: number } | undefined;
   readonly natives = new Map<string, NativeCall>();
 }
 
@@ -853,24 +857,42 @@ export class AgyRuntime {
         turn.ended = true;
         const notice = turn.notice;
         turn.notice = undefined;
-        if (turn.failure) turn.events.push({ kind: "error", error: turn.failure });
-        else if (notice !== undefined && response.stopReason !== "cancelled") {
-          // AGY reports a failed turn as its last words and ends it as answered: for pi it is the error it is, which pi's
-          // retry rules judge; a used-up quota is final.
-          turn.events.push({ kind: "error", error: turnError(new AgyError(`AGY ended the turn with an error: ${AGY_NOTICE.exec(notice)![1]!.trim()}`)) });
-        } else {
-          if (notice !== undefined) turn.events.push({ kind: "text", text: notice });
+        if (turn.failure) return turn.events.push({ kind: "error", error: turn.failure });
+        const answered = () => {
+          if (notice) turn.events.push({ kind: "text", text: notice.text });
           turn.events.push({ kind: "end", response });
-        }
+        };
+        if (!notice || response.stopReason !== "end_turn") return answered();
+        // AGY reports a failed turn as its last words and ends it as answered: for pi it is the error it is, which pi's
+        // retry rules judge; a used-up quota is final. The model's own words of that form are not in agy's log as an error.
+        void this.#reported(agy, notice).then((error) => {
+          if (error === undefined) return answered();
+          turn.events.push({ kind: "error", error: turnError(new AgyError(`AGY ended the turn with an error: ${error}`)), response });
+        });
       },
       (error: unknown) => {
         if (seq !== turn.seq || turn.ended) return;
         turn.ended = true;
-        if (turn.notice !== undefined) turn.events.push({ kind: "text", text: turn.notice });
+        if (turn.notice) turn.events.push({ kind: "text", text: turn.notice.text });
         turn.notice = undefined;
         turn.events.push({ kind: "error", error: turn.failure ?? turnError(error) });
       },
     );
+  }
+
+  /**
+   * The error of AGY's report of a failed turn, when agy's log reported it too, or there is no log to ask: agy reports
+   * the error in its log as it ends the turn (an "agent executor error", or the report's own words). Undefined when the
+   * log has no such error: the words were the model's.
+   */
+  async #reported(agy: AgyProcess, notice: { text: string; at: number }): Promise<string | undefined> {
+    const error = AGY_NOTICE.exec(notice.text)![1]!.trim();
+    for (let waited = 0; ; waited += 100) {
+      const logged = agy.errorsSince(notice.at - REPORT_LOGGED_MS);
+      if (logged === undefined || logged.some((text) => text.startsWith("agent executor error") || text.includes(error) || error.includes(text))) return error;
+      if (waited >= REPORT_WAIT_MS) return undefined;
+      await new Promise((done) => setTimeout(done, 100));
+    }
   }
 
   /**
@@ -880,8 +902,13 @@ export class AgyRuntime {
    * judges a 5xx as it judges any provider's.
    */
   #failedAttempt(agy: AgyProcess, { thread, attempt, error }: FailedAttempt): void {
+    if (agy !== this.#process) return;
     const status = httpStatus(error);
-    if (agy !== this.#process || status === undefined || (status !== 429 && (status < 500 || status > 599))) return;
+    if (status === undefined || (status !== 429 && (status < 500 || status > 599))) {
+      // Another failure, such as a network error, breaks Google's run of answers: the next one starts again.
+      this.#retries.delete(thread);
+      return;
+    }
     const now = Date.now();
     for (const [key, each] of this.#retries) if (now - each.last > 10 * this.#retryLimitMs) this.#retries.delete(key);
     let retries = this.#retries.get(thread);
@@ -911,7 +938,9 @@ export class AgyRuntime {
             `Google answered HTTP 429 (RESOURCE_EXHAUSTED) to AGY's model requests for ${seconds} s (${retries.attempts} attempts), so pi-agy stopped the turn: quota exceeded, or request refused. ` +
               `Either the Google AI subscription's quota is used up (/usage in agy shows it), or Google refused this request, as its backend does for some system prompts.${log}`,
           )
-        : new AgyError(`Google answered HTTP ${status} to AGY's model requests for ${seconds} s (${retries.attempts} attempts), so pi-agy stopped the turn. Google's answer: ${error.slice(0, 600)}.${log}`);
+        : new AgyError(
+            `Google answered HTTP ${status}, a server error, to AGY's model requests for ${seconds} s (${retries.attempts} attempts), so pi-agy stopped the turn. Google's answer: ${error.slice(0, 600)}.${log}`,
+          );
     this.#stop(stuck.binding, agy, stuck.turn, failure);
   }
 
@@ -1011,6 +1040,19 @@ export class AgyRuntime {
     // Calls of a turn that ended before pi took them: AGY heard "still running" and waits for their results as messages.
     const calls: Parked[] = [...leftover];
     turn.consuming = true;
+    // The turn's usage, as AGY's end of it tells.
+    const used = (response: PromptResponse) => {
+      const usage = response.usage ?? {};
+      writer.usage({
+        // AGY's inputTokens leave out what its cache served.
+        input: usage.inputTokens ?? 0,
+        cacheRead: usage.cachedReadTokens ?? 0,
+        cacheWrite: usage.cachedWriteTokens ?? 0,
+        output: usage.outputTokens ?? 0,
+        ...(usage.thoughtTokens !== undefined ? { reasoning: usage.thoughtTokens } : {}),
+        totalTokens: binding.used || usage.totalTokens || 0,
+      });
+    };
     // What AGY saw, with this answer: recorded before pi hears of it.
     const done = (reason: "stop" | "toolUse" | "length") => {
       binding.saw(messages.length + 1, extend(binding.chain(messages).at(-1) ?? "", writer.message), messages);
@@ -1053,19 +1095,11 @@ export class AgyRuntime {
             break;
           case "error":
             if (binding.turn === turn) binding.turn = undefined;
+            if (event.response) used(event.response);
             return writer.fail(event.error);
           case "end": {
             if (binding.turn === turn) binding.turn = undefined;
-            const usage = event.response.usage ?? {};
-            writer.usage({
-              // AGY's inputTokens leave out what its cache served.
-              input: usage.inputTokens ?? 0,
-              cacheRead: usage.cachedReadTokens ?? 0,
-              cacheWrite: usage.cachedWriteTokens ?? 0,
-              output: usage.outputTokens ?? 0,
-              ...(usage.thoughtTokens !== undefined ? { reasoning: usage.thoughtTokens } : {}),
-              totalTokens: binding.used || usage.totalTokens || 0,
-            });
+            used(event.response);
             const reason = event.response.stopReason;
             if (reason === "cancelled") return writer.fail("The AGY turn was cancelled", true);
             if (reason === "refusal") return writer.fail(new AgyError("AGY refused to answer (refusal)"));
@@ -1097,16 +1131,16 @@ export class AgyRuntime {
     }
     const turn = binding.turn;
     if (!turn || turn.ended) return;
-    if (NEWS.has(update.sessionUpdate)) {
-      turn.heard = Date.now();
-      // More came after a chunk in the form of AGY's report of a failed turn: it was the model's text.
-      if (turn.notice !== undefined) turn.events.push({ kind: "text", text: turn.notice });
+    if (NEWS.has(update.sessionUpdate)) turn.heard = Date.now();
+    if (turn.notice && update.sessionUpdate !== "tool_call_update" && NEWS.has(update.sessionUpdate)) {
+      // The model went on after a chunk in the form of AGY's report of a failed turn: it was the model's text.
+      turn.events.push({ kind: "text", text: turn.notice.text });
       turn.notice = undefined;
     }
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
         if (update.content?.type === "text" && update.content.text) {
-          if (AGY_NOTICE.test(update.content.text)) turn.notice = update.content.text;
+          if (AGY_NOTICE.test(update.content.text)) turn.notice = { text: update.content.text, at: Date.now() };
           else turn.events.push({ kind: "text", text: update.content.text });
         }
         return;

@@ -234,7 +234,7 @@ describe("Google's HTTP 503 and other server errors", () => {
     const agy = runtime({ retryLimitMs: 1_000 });
     const message = await answer(agy, [system(), user("say working\nfail503 40 200\nsay late")]);
     expect(message.stopReason).toBe("error");
-    expect(message.errorMessage).toMatch(/^Google answered HTTP 503 to AGY's model requests for \d+ s \(\d+ attempts\), so pi-agy stopped the turn/);
+    expect(message.errorMessage).toMatch(/^Google answered HTTP 503, a server error, to AGY's model requests for \d+ s \(\d+ attempts\), so pi-agy stopped the turn/);
     expect(message.errorMessage).toContain("No capacity available for model fake-model-high on the server");
     expect(message.errorMessage).not.toMatch(/quota/i);
     // A 503 is Google's state now, not this request's fault: pi's rules let the host try again later.
@@ -251,16 +251,29 @@ describe("Google's HTTP 503 and other server errors", () => {
     expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "fine" }));
   });
 
+  // In these, each run of one answer spans 1 s of attempts, read up to 0.5 s late: under the limit of 2 s. Counted
+  // together, they would pass it.
   it("counts the time of one request's 503s and 429s apart", async () => {
-    // 0.8 s of 503s, then 0.8 s of 429s, in one request: neither answer lasts the limit.
-    const message = await answer(runtime({ retryLimitMs: 1_000 }), [system(), user("fail503 4 200\nfail429 4 200\nsay fine")]);
+    const message = await answer(runtime({ retryLimitMs: 2_000 }), [system(), user("fail503 3 500\nfail429 3 500\nsay fine")]);
     expect(message.stopReason).toBe("stop");
   });
 
   it("counts each request of a session on its own", async () => {
-    // Two requests of one session on one thread of agy's log, each 0.8 s of 503s: the second starts again at attempt 1.
-    const message = await answer(runtime({ retryLimitMs: 1_000 }), [system(), user("fail503 4 200\nsay between\nfail503 4 200\nsay fine")]);
+    // Two requests of one session on one thread of agy's log, with no news between them: the second starts again at attempt 1.
+    const message = await answer(runtime({ retryLimitMs: 2_000 }), [system(), user("fail503 3 500\nsleep 1\nfail503 3 500\nsay fine")]);
     expect(message.stopReason).toBe("stop");
+  });
+
+  it("starts the count again after another failure, such as a network error", async () => {
+    const message = await answer(runtime({ retryLimitMs: 2_000 }), [system(), user("fail429 3 500\nfail000 3 500\nfail429 3 500\nsay fine")]);
+    expect(message.stopReason).toBe("stop");
+  });
+
+  it("gives a server error that pi knows by no number to pi's retry rules too", async () => {
+    const message = await answer(runtime({ retryLimitMs: 1_000 }), [system(), user("fail507 40 200\nsay late")]);
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toMatch(/^Google answered HTTP 507, a server error/);
+    expect(isRetryableAssistantError(message)).toBe(true);
   });
 
   it("reads Google's status in agy's words", () => {
@@ -286,6 +299,27 @@ describe("AGY's report of a failed turn", () => {
     expect(isRetryableAssistantError(message)).toBe(true);
     expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "working" }));
     expect(JSON.stringify(message.content)).not.toContain("⚠");
+    expect(message.usage.output).toBe(5);
+  });
+
+  it("is an error by its form alone when agy has no log to ask", async () => {
+    process.env.FAKE_AGY_NO_LOG_FILE = "1";
+    const message = await answer(runtime(), [system(), user("notice failed to construct executor: plan model not specified; you must specify a valid model")]);
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toBe("AGY ended the turn with an error: failed to construct executor: plan model not specified; you must specify a valid model");
+  });
+
+  it("is the model's text when agy's log has no such error", async () => {
+    const message = await answer(runtime(), [system(), user("say Done.\nwarn Back up your files first.")]);
+    expect(message.stopReason).toBe("stop");
+    const text = message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+    expect(text).toBe("Done.\n⚠ Back up your files first.\n");
+  });
+
+  it("is the model's text when the turn ends for another reason", async () => {
+    const message = await answer(runtime(), [system(), user("notice careful\nstopreason max_tokens")]);
+    expect(message.stopReason).toBe("length");
+    expect(message.content).toContainEqual(expect.objectContaining({ type: "text", text: "\n⚠ careful\n" }));
   });
 
   it("keeps a used-up quota final", async () => {
