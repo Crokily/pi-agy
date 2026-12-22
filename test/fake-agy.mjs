@@ -14,8 +14,57 @@
 //   stopreason <reason>       end the turn with this stopReason instead of end_turn
 // Every request and notification it gets is appended to $FAKE_AGY_LOG as a JSON line.
 // FAKE_AGY_NO_LOG_FILE=1: an agy without --log-file.
-import { appendFileSync } from "node:fs";
+//
+// The sign-in, with agy 1.6.1's words: `login --status`, `login --no-browser`, `acp --login`, `models` and `--help`. The
+// account and the kind of its sign-in are in $FAKE_AGY_SIGN_IN ({ account, kind: "login" | "acp" }; no file: not signed
+// in). The code "4/<name>" signs in as <name>@example.com; any other code is wrong.
+// FAKE_AGY_OLD=1: an agy before 1.5.28, without `login`. FAKE_AGY_OFFLINE=1: Google cannot be reached.
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2).join(" ");
+const signInFile = process.env.FAKE_AGY_SIGN_IN;
+if (signInFile && !(args.startsWith("acp") && args !== "acp --login")) await signInCommand();
+
+async function signInCommand() {
+  const old = Boolean(process.env.FAKE_AGY_OLD);
+  const end = (code, text) => {
+    (code === 0 ? process.stdout : process.stderr).write(`${text}\n`);
+    process.exit(code);
+  };
+  const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+  const ask = async (question) => {
+    process.stdout.write(question);
+    return (await lines.next()).value;
+  };
+  const current = existsSync(signInFile) ? JSON.parse(readFileSync(signInFile, "utf8")) : undefined;
+  if (args === "--help") end(0, `Usage of agy:\n  --add-dir  Add a directory\n\nAvailable subcommands:\n  acp        Start the Agent Client Protocol (ACP) stdio server\n${old ? "" : "  login      Sign in to your account\n"}  models     List available models`);
+  if (args === "models") {
+    if (!current) end(1, "Fetching available models...\nError: Please sign in to view available models. Launch the CLI without arguments to sign in.");
+    end(0, "Fetching available models...\nfake-model-high\tFake (High)");
+  }
+  if (old && args.startsWith("login")) end(2, "flags provided but not defined");
+  if (args === "login --status") {
+    if (process.env.FAKE_AGY_OFFLINE) end(1, 'Error: could not verify saved credentials: Post "https://oauth2.googleapis.com/token": connection refused');
+    if (!current) end(1, "Error: not signed in; run 'agy login' to sign in");
+    end(0, `Signed in as ${current.account} (Google OAuth).`);
+  }
+  const kind = args === "acp --login" ? "acp" : "login";
+  if (kind === "acp" && current?.kind === "login") end(1, "unified Google session is active; run 'agy login' to sign in again");
+  const code = await ask(`Open this URL in a browser to sign in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=${kind}\n\nPaste the authorization code (or full callback URL) and press Enter:\n`);
+  const name = /^4\/(\w+)$/.exec(code ?? "")?.[1];
+  const refused = 'token exchange failed: oauth2: "invalid_grant" "Malformed auth code."';
+  if (!name) end(1, kind === "acp" ? `couldn't log in: ${refused}` : `E1222 08:33:07.389446       1 unified_oauth.go:278] unifiedOAuth: token exchange failed\nError: ${refused}`);
+  const account = `${name}@example.com`;
+  const plans = ["g1-pro-tier", "g1-ultra-tier"];
+  let plan;
+  if (kind === "login") {
+    plan = plans[Number(await ask(`Select a plan for ${account}:\n${plans.map((each, index) => `  ${index + 1}. ${each}\n`).join("")}Enter plan number (1-${plans.length}, or q to cancel): `)) - 1];
+    if (!plan) end(1, "Error: login cancelled");
+  }
+  writeFileSync(signInFile, JSON.stringify({ account, kind, ...(plan ? { plan } : {}) }));
+  end(0, kind === "acp" ? `Logged in as ${account}.` : `Signed in as ${account} (${plan}).`);
+}
 
 const noLogFile = Boolean(process.env.FAKE_AGY_NO_LOG_FILE);
 if (process.argv.includes("--help")) {

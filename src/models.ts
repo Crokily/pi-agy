@@ -48,9 +48,9 @@ export function parseModels(text: string): AgyModel[] {
 export function listModels(command: string, signal?: AbortSignal): Promise<AgyModel[]> {
   return new Promise((resolve, reject) => {
     execFile(command, ["models"], { timeout: 30_000, signal, maxBuffer: 1_000_000 }, (error, stdout, stderr) => {
-      if (error) return reject(new Error(`AGY could not list its models: ${(stderr || error.message).trim()}`));
+      if (error) return reject(new Error(`agy models failed: ${(stderr || error.message).trim()}`));
       const models = parseModels(stdout);
-      if (models.length === 0) return reject(new Error(`AGY listed no models: ${(stdout || stderr).trim().slice(0, 300)}`));
+      if (models.length === 0) return reject(new Error(`agy models listed no model: ${(stdout || stderr).trim().slice(0, 300)}`));
       resolve(models);
     });
   });

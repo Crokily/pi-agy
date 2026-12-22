@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AssistantMessage, Message, TranscriptContext } from "@earendil-works/pi-ai";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { creditsProblem } from "../src/acp.ts";
 import { FALLBACK, parseModels, toPiModel } from "../src/models.ts";
 import { AgyRuntime, httpStatus, powerShellEnv } from "../src/runtime.ts";
@@ -201,15 +201,20 @@ describe("sessions", () => {
     expect(log.filter((entry) => entry.method === "session/prompt").at(-1)?.params?.prompt?.map((block) => block.text)).toEqual(["say two"]);
   });
 
-  it("ends a reply in progress with the restart reason when the sign-in changes", async () => {
+  it("ends a reply in progress on reset with an error pi retries, and the retry resumes the session", async () => {
     const agy = runtime();
-    const pending = answer(agy, [system(), user("sleep 3000\nsay late")]);
-    await new Promise((done) => setTimeout(done, 300));
+    const messages = [system(), user("sleep 3000\nsay late")];
+    const pending = answer(agy, messages);
+    await vi.waitFor(() => expect(events().some((entry) => entry.method === "session/prompt")).toBe(true), 5000);
     await agy.resetProcess();
-    const message = await pending;
-    expect(message.stopReason).toBe("error");
-    expect(message.errorMessage).toBe("AGY's sign-in changed, so pi-agy is restarting agy acp.");
-    expect(message.content).not.toContainEqual(expect.objectContaining({ type: "text", text: "late" }));
+    const cut = await pending;
+    expect(cut.stopReason).toBe("error");
+    expect(isRetryableAssistantError(cut)).toBe(true);
+    const again = await answer(agy, messages);
+    expect(again.stopReason).toBe("stop");
+    const log = events();
+    expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+    expect(log.find((entry) => entry.method === "session/resume")?.params?.sessionId).toBe("fake-1");
   });
 });
 

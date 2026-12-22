@@ -1344,7 +1344,8 @@ export class AgyRuntime {
     if (this.#starting) await this.#starting.catch(() => {});
     const current = this.#process;
     if (current) {
-      this.#exited(current, "AGY's sign-in changed, so pi-agy is restarting agy acp.");
+      // pi retries an error that says "connection closed": replies in progress go on by themselves on the new account.
+      this.#exited(current, "AGY's sign-in changed, so pi-agy restarted agy acp; connection closed");
       current.kill();
     }
   }
