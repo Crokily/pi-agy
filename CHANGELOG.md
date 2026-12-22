@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.4 (2026-12-23)
 
 - When AGY is signed in already, the sign-in offers to keep the Google account or to sign in with a different one. After a switch, pi-agy restarts its `agy acp`: replies in progress go on by themselves on the new account, and conversations keep their AGY sessions. A cancelled or failed sign-in keeps the old account. (#2, thanks to @willhaveconsequences)
 - pi-agy signs in with `agy login --no-browser` and passes on agy's question for the plan. Before, it used `agy acp --login`, which agy refuses when the computer was signed in with `agy login` or in agy's own terminal. An agy before 1.5.28, which has no `agy login`, still signs in with `agy acp --login`.
