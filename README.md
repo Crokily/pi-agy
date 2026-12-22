@@ -25,6 +25,8 @@ Choose "Sign in with a subscription", then "Google AI Pro or Ultra: Gemini and m
 { "model": "agy/gemini-4-neon" }
 ```
 
+To switch a running gateway's Google account, use `pots page login --bot <id> --provider agy`. `pots login --link` opens a page too, but runs the login in your terminal or SSH session and may save it where the gateway cannot read it. Switching restarts the gateway's `agy acp` process and interrupts a reply in progress.
+
 `pots login --list` shows them all. The bot's thinking level picks the model's level (low, medium, high, xhigh).
 
 You need Node.js 24 or newer and a Google AI Pro or Ultra subscription. A host other than Pots loads pi-agy as the pi extension `npm:@pots/pi-agy`.

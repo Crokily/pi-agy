@@ -1337,6 +1337,18 @@ export class AgyRuntime {
     }
   }
 
+  /** Stop this runtime's agy process; the next request starts it with the current sign-in. */
+  async resetProcess(): Promise<void> {
+    // A start already in flight would use the old sign-in too; wait for it, then stop that process as well. A failed
+    // start is reported by its own request, and leaves nothing to stop.
+    if (this.#starting) await this.#starting.catch(() => {});
+    const current = this.#process;
+    if (current) {
+      this.#exited(current, "AGY's sign-in changed, so pi-agy is restarting agy acp.");
+      current.kill();
+    }
+  }
+
   /** pi's cleanup: one conversation's resources, or all of them and the agy process. */
   cleanup(sessionId?: string): void {
     if (sessionId !== undefined) {

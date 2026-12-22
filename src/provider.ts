@@ -34,7 +34,7 @@ export function createProvider(runtime: AgyRuntime): Provider<typeof API> {
         isSubscription: true,
         loginLabel: "Google AI Pro or Ultra: Gemini and more through Antigravity (agy)",
         login: async (interaction) => {
-          await setUp(interaction, await runtime.configuredCommand());
+          await setUp(interaction, await runtime.configuredCommand(), () => runtime.resetProcess());
           return { type: "oauth", access: MARKER, refresh: MARKER, expires: Number.MAX_SAFE_INTEGER };
         },
         refresh: async (credential) => credential,

@@ -185,6 +185,32 @@ describe("sessions", () => {
     await answer(agy, [...messages, user("say fork")], { toolEnvironment: { conversation: "7" } });
     expect(events().filter((entry) => entry.method === "session/new")).toHaveLength(2);
   });
+
+  it("replaces the process on reset and resumes the conversation in the new one", async () => {
+    const agy = runtime();
+    const messages = [system(), user("say one")];
+    const first = await answer(agy, messages);
+    await agy.resetProcess();
+    messages.push(first, user("say two"));
+    const second = await answer(agy, messages);
+    expect(second.stopReason).toBe("stop");
+    const log = events();
+    expect(log.filter((entry) => entry.method === "initialize")).toHaveLength(2);
+    expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+    expect(log.find((entry) => entry.method === "session/resume")?.params?.sessionId).toBe("fake-1");
+    expect(log.filter((entry) => entry.method === "session/prompt").at(-1)?.params?.prompt?.map((block) => block.text)).toEqual(["say two"]);
+  });
+
+  it("ends a reply in progress with the restart reason when the sign-in changes", async () => {
+    const agy = runtime();
+    const pending = answer(agy, [system(), user("sleep 3000\nsay late")]);
+    await new Promise((done) => setTimeout(done, 300));
+    await agy.resetProcess();
+    const message = await pending;
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toBe("AGY's sign-in changed, so pi-agy is restarting agy acp.");
+    expect(message.content).not.toContainEqual(expect.objectContaining({ type: "text", text: "late" }));
+  });
 });
 
 describe("Google's HTTP 429", () => {
