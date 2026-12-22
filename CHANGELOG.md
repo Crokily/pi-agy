@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- When AGY is signed in already, the sign-in offers to keep the Google account or to sign in with a different one. After a switch, pi-agy restarts its `agy acp`: replies in progress go on by themselves on the new account, and conversations keep their AGY sessions. A cancelled or failed sign-in keeps the old account. (#2, thanks to @willhaveconsequences)
+- pi-agy signs in with `agy login --no-browser` and passes on agy's question for the plan. Before, it used `agy acp --login`, which agy refuses when the computer was signed in with `agy login` or in agy's own terminal. An agy before 1.5.28, which has no `agy login`, still signs in with `agy acp --login`.
+
 ## 0.1.3 (2026-12-04)
 
 - When Google keeps answering an AGY model request with HTTP 503 (`UNAVAILABLE`, "No capacity available for model …") or another server error for about a minute, pi-agy stops the turn, as it does for HTTP 429, with an error that names Google's answer as a server error; the host's retry rules decide when to try again (pi retries it a few times). Another failure in between, such as a network error, starts the minute again. Before, `agy` made 9 attempts in about 2.5 minutes, each sending the whole request again, and said so only in its log.

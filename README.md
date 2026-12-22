@@ -19,15 +19,15 @@ pi-agy is not made or endorsed by Google. Antigravity is Google's product.
 pots login
 ```
 
-Choose "Sign in with a subscription", then "Google AI Pro or Ultra: Gemini and more through Antigravity". It adds pi-agy, installs `agy` with Google's own install script when it is missing (it asks first), and signs in with Antigravity's own sign-in: a link, then the code the page shows, which also works over SSH. Then restart the gateway (`pots service restart`) and give a bot one of the account's models:
+Choose "Sign in with a subscription", then "Google AI Pro or Ultra: Gemini and more through Antigravity". It adds pi-agy, installs `agy` with Google's own install script when it is missing (it asks first), and signs in with Antigravity's own sign-in: a link, the code the page shows, and the plan, which also works over SSH. Then restart the gateway (`pots service restart`) and give a bot one of the account's models:
 
 ```json
 { "model": "agy/gemini-4-neon" }
 ```
 
-To switch a running gateway's Google account, use `pots page login --bot <id> --provider agy`. `pots login --link` opens a page too, but runs the login in your terminal or SSH session and may save it where the gateway cannot read it. Switching restarts the gateway's `agy acp` process and interrupts a reply in progress.
-
 `pots login --list` shows them all. The bot's thinking level picks the model's level (low, medium, high, xhigh).
+
+To use another Google account, sign in again on the login page that `pots page login --bot <id> --provider agy` gives, and choose the other account. The gateway's `agy acp` restarts, and replies in progress go on by themselves on the new account. After a switch with `pots login` in a terminal, restart the gateway yourself.
 
 You need Node.js 24 or newer and a Google AI Pro or Ultra subscription. A host other than Pots loads pi-agy as the pi extension `npm:@pots/pi-agy`.
 
