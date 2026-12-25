@@ -236,12 +236,13 @@ describe("an agy that is told to stop", () => {
     const messages = [system(), user("say working\nsleep 1500\nsay finished")];
     const pending = answer(agy, messages);
     await prompted();
-    process.kill(events()[0]!.pid, "SIGTERM");
+    const { pid } = events()[0]!;
+    process.kill(pid, "SIGTERM");
     const cut = await pending;
     expect(cut.stopReason).toBe("error");
     expect(isRetryableAssistantError(cut)).toBe(true);
-    // pi waits before it asks again; a request that comes sooner fails the same way.
-    await new Promise((done) => setTimeout(done, 500));
+    // pi waits 2 seconds before it asks again: agy is gone by then.
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), 5000);
     const again = await answer(agy, messages);
     expect(again.stopReason).toBe("stop");
     expect(again.content).toContainEqual(expect.objectContaining({ type: "text", text: "workingfinished" }));
@@ -502,9 +503,21 @@ describe("pi-agy's hooks", () => {
     });
   });
 
-  it("withholds an output that AGY does not show the hook", async () => {
+  it("reads an output that AGY does not hand to the hook from AGY's folder, and withholds one that is too large to read", async () => {
     const post = await masking();
-    expect((await post({ toolCall: { name: "run_command", args: {} } })).overwriteResult).toMatch(/^Withheld/);
+    const step = join(home, "brain", ".system_generated", "steps", "3");
+    mkdirSync(step, { recursive: true });
+    const call = { stepIdx: 3, artifactDirectoryPath: join(home, "brain"), toolCall: { name: "run_command", args: {} } };
+    expect((await post(call)).overwriteResult).toMatch(/^Withheld/);
+    writeFileSync(join(step, "output.txt"), "Command output:\nhunter2-secret\n");
+    expect(await post(call)).toEqual({ overwriteResult: "Command output:\n[secret]\n" });
+    // AGY refuses a hook's answer over 1 MB, and then shows its model the output as it is.
+    writeFileSync(join(step, "output.txt"), `first hunter2-secret\n${"x".repeat(2_000_000)}\nlast hunter2-secret\n`);
+    const cut = String((await post(call)).overwriteResult);
+    expect(cut).toMatch(/^first \[secret\]\nx+\n… \(cut here\)\nx+\nlast \[secret\]\n$/);
+    expect(cut.length).toBeLessThan(100_000);
+    truncateSync(join(step, "output.txt"), 600_000_000);
+    expect((await post(call)).overwriteResult).toMatch(/^Withheld/);
   });
 });
 
@@ -522,6 +535,11 @@ describe.skipIf(process.platform === "win32")("the commands AGY runs", () => {
     const [handedOver, ended] = await run(1500, "echo first hunter2-secret; printf 'password hunter2-secret? '; sleep 2; echo; echo last hunter2-secret >&2");
     expect(handedOver!.handedOver).toBe("first [secret]\npassword [secret]? ");
     expect(ended!.ran).toBe("first [secret]\npassword [secret]? \nlast [secret]\n");
+  });
+
+  it("show what a Python program printed so far when it goes to the background", async () => {
+    const [handedOver] = await run(1500, `python3 -c "import time; print('progress'); time.sleep(2)"`);
+    expect(handedOver!.handedOver).toBe("progress\n");
   });
 
   it("keep their exit code, their environment, and the end of a large output", async () => {

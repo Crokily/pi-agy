@@ -35,7 +35,8 @@ export function createProvider(runtime: AgyRuntime): Provider<typeof API> {
         loginLabel: "Google AI Pro or Ultra: Gemini and more through Antigravity (agy)",
         login: async (interaction) => {
           await setUp(interaction, await runtime.configuredCommand(), () => runtime.resetProcess());
-          return { type: "oauth", access: MARKER, refresh: MARKER, expires: Number.MAX_SAFE_INTEGER };
+          // Its own for each sign-in: a host that waits for a quota's reset sees by it that the account may be another one.
+          return { type: "oauth", access: `${MARKER}-${Date.now()}`, refresh: MARKER, expires: Number.MAX_SAFE_INTEGER };
         },
         refresh: async (credential) => credential,
         toAuth: async () => ({}),
