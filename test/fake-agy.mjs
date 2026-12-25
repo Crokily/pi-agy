@@ -12,13 +12,19 @@
 //                             "\n⚠ <text>\n"
 //   warn <text>               the model's own words in that form, not in the log
 //   stopreason <reason>       end the turn with this stopReason instead of end_turn
-// Every request and notification it gets is appended to $FAKE_AGY_LOG as a JSON line.
+//   run <wait ms> <command>   run a shell command as agy does: when it still runs after the wait, it goes to the
+//                             background, and the model is shown its newest 1,000 characters (handedOver in the log);
+//                             ran in the log: all it printed, and how it ended
+// Every request and notification it gets is appended to $FAKE_AGY_LOG as a JSON line, with this process's ID.
+// SIGTERM, as agy 1.6.4: it says so in its log, ends every open turn with end_turn, refuses new requests, and exits a
+// moment later with code 0.
 // FAKE_AGY_NO_LOG_FILE=1: an agy without --log-file.
 //
 // The sign-in, with agy 1.6.1's words: `login --status`, `login --no-browser`, `acp --login`, `models` and `--help`. The
 // account and the kind of its sign-in are in $FAKE_AGY_SIGN_IN ({ account, kind: "login" | "acp" }; no file: not signed
 // in). The code "4/<name>" signs in as <name>@example.com; any other code is wrong.
 // FAKE_AGY_OLD=1: an agy before 1.5.28, without `login`. FAKE_AGY_OFFLINE=1: Google cannot be reached.
+import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
@@ -92,7 +98,7 @@ const FAILURES = {
 const failure = (status) => FAILURES[status] ?? ["machine_generate.go:596", `transport error (Unknown, HTTP ${status}): status ${status}: UNKNOWN (code ${status})`];
 glog(1, "fake agy acp started");
 
-const log = (entry) => process.env.FAKE_AGY_LOG && appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify(entry)}\n`);
+const log = (entry) => process.env.FAKE_AGY_LOG && appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify({ pid: process.pid, ...entry })}\n`);
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const update = (sessionId, update) => send({ method: "session/update", params: { sessionId, update } });
 const sessions = new Map();
@@ -123,6 +129,34 @@ async function mcp(session, method, params) {
   return post({ id: Math.floor(Math.random() * 1e9), method, params });
 }
 
+let stopping = false;
+process.on("SIGTERM", () => {
+  stopping = true;
+  glog(68, "Received signal terminated, shutting down", "serve.go:74");
+  for (const { turn } of sessions.values()) if (turn && !turn.done) send({ id: turn.id, result: { stopReason: "end_turn" } });
+  setTimeout(() => process.exit(0), 300);
+});
+
+function runCommand(session, wait, command) {
+  return new Promise((done) => {
+    const child = spawn("bash", ["-c", command], { env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: session.id }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (text) => (output += text));
+    const timer = setTimeout(() => {
+      log({ handedOver: output.slice(-1000) });
+      done();
+    }, wait);
+    child.on("exit", (code, signal) => {
+      clearTimeout(timer);
+      // What the command left running dies with its terminal.
+      setTimeout(() => {
+        log({ ran: output, code, signal });
+        done();
+      }, 20);
+    });
+  });
+}
+
 async function run(session, prompt, turn) {
   const text = prompt.map((block) => block.text ?? "").join("\n");
   // agy logs a session's model requests on one thread; a request's attempts count from 1.
@@ -137,6 +171,7 @@ async function run(session, prompt, turn) {
       if (verb === "notice") glog(session.thread, rest.join(" "), "errorreport.go:282", "E");
       update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n⚠ ${rest.join(" ")}\n` } });
     } else if (verb === "stopreason") turn.stopReason = rest[0];
+    else if (verb === "run") await runCommand(session, Number(rest[0]), rest.slice(1).join(" "));
     else if (verb === "sleep") await new Promise((done) => setTimeout(done, Number(rest[0])));
     else if (failing) {
       const [source, error] = failure(failing[1]);
@@ -161,6 +196,7 @@ rl.on("line", async (line) => {
   const message = JSON.parse(line);
   log({ method: message.method, params: message.params });
   const reply = (result) => send({ id: message.id, result });
+  if (stopping && message.id !== undefined) return send({ id: message.id, error: { code: -32603, message: "context canceled" } });
   switch (message.method) {
     case "initialize":
       return reply({ protocolVersion: 1, agentInfo: { name: "fake", version: "0.0.1" }, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } } });
@@ -200,7 +236,7 @@ rl.on("line", async (line) => {
       turn.running = run(session, message.params.prompt, turn);
       await turn.running;
       turn.done = true;
-      if (turn.steered) return;
+      if (turn.steered || stopping) return;
       update(session.id, { sessionUpdate: "usage_update", used: 1234, size: 100000 });
       return send({ id: message.id, result: { stopReason: turn.cancelled ? "cancelled" : (turn.stopReason ?? "end_turn"), usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 100 } } });
     }

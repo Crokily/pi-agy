@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,7 +28,17 @@ function runtime(options: { retryLimitMs?: number } = {}): AgyRuntime {
   return created;
 }
 
-function events(): { method?: string; params?: { prompt?: { text?: string }[]; sessionId?: string }; toolResult?: string }[] {
+interface Logged {
+  pid: number;
+  method?: string;
+  params?: { prompt?: { text?: string }[]; sessionId?: string };
+  toolResult?: string;
+  handedOver?: string;
+  ran?: string;
+  code?: number | null;
+}
+
+function events(): Logged[] {
   if (!existsSync(logFile)) return [];
   return readFileSync(logFile, "utf8")
     .trim()
@@ -218,6 +228,37 @@ describe("sessions", () => {
   });
 });
 
+describe("an agy that is told to stop", () => {
+  const prompted = () => vi.waitFor(() => expect(events().some((entry) => entry.method === "session/prompt")).toBe(true), 5000);
+
+  it("does not end the turn it cut as an answer: pi gets an error it retries, and the retry finishes the work", async () => {
+    const agy = runtime();
+    const messages = [system(), user("say working\nsleep 1500\nsay finished")];
+    const pending = answer(agy, messages);
+    await prompted();
+    process.kill(events()[0]!.pid, "SIGTERM");
+    const cut = await pending;
+    expect(cut.stopReason).toBe("error");
+    expect(isRetryableAssistantError(cut)).toBe(true);
+    // pi waits before it asks again; a request that comes sooner fails the same way.
+    await new Promise((done) => setTimeout(done, 500));
+    const again = await answer(agy, messages);
+    expect(again.stopReason).toBe("stop");
+    expect(again.content).toContainEqual(expect.objectContaining({ type: "text", text: "workingfinished" }));
+    expect(events().filter((entry) => entry.method === "session/new")).toHaveLength(1);
+  });
+
+  it("does not fail a request that comes while it stops with an error pi does not retry", async () => {
+    const agy = runtime();
+    await answer(agy, [system(), user("say hi")]);
+    process.kill(events()[0]!.pid, "SIGTERM");
+    await new Promise((done) => setTimeout(done, 100));
+    const refused = await answer(agy, [system(), user("say hi")], { sessionId: "s2" });
+    expect(refused.stopReason).toBe("error");
+    expect(isRetryableAssistantError(refused)).toBe(true);
+  });
+});
+
 describe("Google's HTTP 429", () => {
   it("stops a turn whose model request agy keeps retrying on HTTP 429, with an error pi does not retry", async () => {
     const agy = runtime({ retryLimitMs: 1_000 });
@@ -360,6 +401,25 @@ describe("AGY's report of a failed turn", () => {
     expect(isRetryableAssistantError(message)).toBe(false);
   });
 
+  it.each([
+    ["4h33m33s", 16_413],
+    ["20m10s", 1_210],
+    ["30s", 30],
+  ])("tells pi when a used-up quota resets, as the 429 of any provider does (%s)", async (span, seconds) => {
+    const responses: unknown[] = [];
+    const message = await answer(runtime(), [system(), user(`notice Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ${span}.`)], {
+      onResponse: (response: unknown) => void responses.push(response),
+    });
+    expect(message.stopReason).toBe("error");
+    expect(responses).toEqual([{ status: 429, headers: { "retry-after": String(seconds) } }]);
+  });
+
+  it("names no time to pi when Google names none", async () => {
+    const responses: unknown[] = [];
+    await answer(runtime(), [system(), user("notice You have exhausted your capacity on this model.")], { onResponse: (response: unknown) => void responses.push(response) });
+    expect(responses).toEqual([]);
+  });
+
   it("is the model's text when more follows it", async () => {
     const message = await answer(runtime(), [system(), user("notice careful\nsay done")]);
     expect(message.stopReason).toBe("stop");
@@ -414,17 +474,69 @@ describe("pi-agy's hooks", () => {
     expect(command.reason).toContain("mcp_pi_");
   });
 
-  it("masks known secrets in the output of AGY's commands", async () => {
+  const mask = (text: string) => text.replaceAll("hunter2-secret", "[secret]");
+
+  /** A session whose tool environment masks secrets, and what a PostToolUse hook of one of its tool calls answers. */
+  async function masking(): Promise<(input: Record<string, unknown>) => Promise<Record<string, unknown>>> {
     const agy = runtime();
-    await answer(agy, [system(), user("say hi")], { toolEnvironment: { conversation: "1", mask: (text: string) => text.replaceAll("hunter2-secret", "[secret]") } });
-    const sessionId = events().find((entry) => entry.method === "session/prompt")?.params?.sessionId;
-    const artifacts = join(home, "brain");
-    mkdirSync(join(artifacts, ".system_generated", "steps", "3"), { recursive: true });
-    writeFileSync(join(artifacts, ".system_generated", "steps", "3", "output.txt"), "Command output:\nhunter2-secret\n");
-    const masked = await hook(agy, { hookEventName: "PostToolUse", conversationId: sessionId, stepIdx: 3, artifactDirectoryPath: artifacts, toolCall: { name: "run_command", args: {} } });
-    expect(masked.overwriteResult).toBe("Command output:\n[secret]\n");
-    writeFileSync(join(artifacts, ".system_generated", "steps", "3", "output.txt"), "nothing secret\n");
-    expect(await hook(agy, { hookEventName: "PostToolUse", conversationId: sessionId, stepIdx: 3, artifactDirectoryPath: artifacts, toolCall: { name: "run_command", args: {} } })).toEqual({});
+    await answer(agy, [system(), user("say hi")], { toolEnvironment: { conversation: "1", mask } });
+    const conversationId = events().find((entry) => entry.method === "session/prompt")?.params?.sessionId;
+    return (input) => hook(agy, { hookEventName: "PostToolUse", conversationId, ...input });
+  }
+
+  it.each(["run_command", "manage_task", "read_file"])("masks known secrets in what AGY's %s shows its model", async (name) => {
+    const post = await masking();
+    expect(await post({ toolCall: { name, args: {} }, result: "Command output:\nhunter2-secret\n" })).toEqual({ overwriteResult: "Command output:\n[secret]\n" });
+    expect(await post({ toolCall: { name, args: {} }, result: "nothing secret\n" })).toEqual({});
+  });
+
+  it("masks a very large output without reading all of it", async () => {
+    const post = await masking();
+    const step = join(home, "brain", ".system_generated", "steps", "3");
+    mkdirSync(step, { recursive: true });
+    writeFileSync(join(step, "output.txt"), "hunter2-secret\n");
+    truncateSync(join(step, "output.txt"), 600_000_000);
+    const result = "The tool's output was truncated due to being too long.\nhunter2-secret\n";
+    expect(await post({ stepIdx: 3, artifactDirectoryPath: join(home, "brain"), toolCall: { name: "run_command", args: {} }, result })).toEqual({
+      overwriteResult: "The tool's output was truncated due to being too long.\n[secret]\n",
+    });
+  });
+
+  it("withholds an output that AGY does not show the hook", async () => {
+    const post = await masking();
+    expect((await post({ toolCall: { name: "run_command", args: {} } })).overwriteResult).toMatch(/^Withheld/);
+  });
+});
+
+// AGY runs commands with bash only where there is no PowerShell.
+describe.skipIf(process.platform === "win32")("the commands AGY runs", () => {
+  /** What AGY got of one command: when it handed it over to the background, and at its end. */
+  async function run(wait: number, command: string, toolEnvironment: Record<string, unknown> = {}): Promise<Logged[]> {
+    const mask = (text: string) => text.replaceAll("hunter2-secret", "[secret]");
+    await answer(runtime(), [system(), user(`run ${wait} ${command}`)], { toolEnvironment: { conversation: "1", mask, ...toolEnvironment } });
+    await vi.waitFor(() => expect(events().some((entry) => entry.ran !== undefined)).toBe(true), 10_000);
+    return events().filter((entry) => entry.handedOver !== undefined || entry.ran !== undefined);
+  }
+
+  it("mask known secrets from the first line on, also in what AGY shows its model when a command goes to the background", async () => {
+    const [handedOver, ended] = await run(1500, "echo first hunter2-secret; printf 'password hunter2-secret? '; sleep 2; echo; echo last hunter2-secret >&2");
+    expect(handedOver!.handedOver).toBe("first [secret]\npassword [secret]? ");
+    expect(ended!.ran).toBe("first [secret]\npassword [secret]? \nlast [secret]\n");
+  });
+
+  it("keep their exit code, their environment, and the end of a large output", async () => {
+    const [ended] = await run(9000, "echo $GREETING $BASH_ENV$PI_AGY_MASKED; seq 200000; exit 7", { env: { ...process.env, GREETING: "hello" } });
+    expect(ended!.code).toBe(7);
+    expect(ended!.ran!.startsWith("hello\n1\n2\n")).toBe(true);
+    expect(ended!.ran!.endsWith("\n199999\n200000\n")).toBe(true);
+    expect(ended!.ran!.length).toBe("hello\n".length + 1_288_895);
+  });
+
+  it("end when the command ends, not when what it left running does", async () => {
+    const started = Date.now();
+    const [ended] = await run(9000, "sleep 30 & echo started");
+    expect(ended!.ran).toBe("started\n");
+    expect(Date.now() - started).toBeLessThan(8000);
   });
 });
 
