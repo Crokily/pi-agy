@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setUp } from "../src/login.ts";
+import { createProvider } from "../src/provider.ts";
+import { AgyRuntime } from "../src/runtime.ts";
 
 const fake = fileURLToPath(new URL("./fake-agy.mjs", import.meta.url));
 chmodSync(fake, 0o755);
@@ -122,4 +124,16 @@ describe("an agy without the login command", () => {
     expect(asked[0]).toMatch(/^AGY is signed in on this computer\. Keep/);
     expect(restartedAs).toEqual(["new@example.com"]);
   });
+});
+
+it("stores a different credential after each sign-in, so a host that watches its logins sees an account switch", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-agy-login-"));
+  vi.stubEnv("PI_AGY_HOME", home);
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ command: fake }));
+  const { login } = createProvider(new AgyRuntime(() => {})).auth.oauth!;
+  const signInAs = (...answers: string[]) => login({ signal: new AbortController().signal, prompt: async () => answers.shift()!, notify: () => {} });
+  const first = await signInAs("4/old", "1");
+  const second = await signInAs("switch", "4/new", "1");
+  expect(stored().account).toBe("new@example.com");
+  expect(second).not.toEqual(first);
 });

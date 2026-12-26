@@ -4,7 +4,7 @@
 // tool; its next request brings the result, which goes back to the waiting call, and the same AGY turn goes on.
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,9 +82,13 @@ const CANCEL_WAIT_MS = 5_000;
 /** What AGY's own tools may show of their input and output in pi's record. */
 const NOTE_INPUT = 300;
 const NOTE_OUTPUT = 400;
+/** The largest file that a hook reads to mask secrets in what AGY shows of it: the host waits meanwhile. */
+const LARGEST_CHECK = 10_000_000;
 /** AGY's notice, instead of an error, when the subscription's quota is used up. */
 const QUOTA_NOTICE = /^\s*Usage Limit Reached\s*\n+\s*You have reached your current quota/;
 const QUOTA_ERROR = /exhausted your quota|reached your current quota|Usage Limit Reached|Individual quota reached|exhausted your capacity/i;
+/** When a used-up quota resets, in Google's words: "Resets in 87h37m40s.", "Resets in 20m10s.", "Resets in 30s." */
+const QUOTA_RESET = /\bResets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/;
 /**
  * How agy acp reports that a turn failed: one message chunk "\n⚠ <error>\n", and the turn ends as if it had answered.
  * A failed model request does so after agy's own retries, such as 9 attempts in about 2.5 minutes for HTTP 503.
@@ -470,10 +474,10 @@ export class AgyRuntime {
 
   stream(model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
     const stream = createAssistantMessageEventStream();
-    const writer = new SliceWriter(stream, model, undefined);
+    const writer = new SliceWriter(stream, model, options?.onResponse);
     this.#serve(model, context.messages, options ?? {}, writer).catch((error: unknown) => {
       this.log(`request failed: ${error instanceof Error ? error.stack : String(error)}`);
-      writer.fail(error);
+      return writer.fail(error);
     });
     return stream;
   }
@@ -589,7 +593,7 @@ export class AgyRuntime {
         '[ -n "$PI_AGY_HOST_BASH_ENV" ] && . "$PI_AGY_HOST_BASH_ENV"',
         `__pi_agy_env=${shellQuote(join(home, "env"))}/"\${ANTIGRAVITY_CONVERSATION_ID:-none}.sh"`,
         '[ -f "$__pi_agy_env" ] && . "$__pi_agy_env"',
-        "unset __pi_agy_env PI_AGY_HOST_BASH_ENV BASH_ENV",
+        "unset __pi_agy_env PI_AGY_HOST_BASH_ENV BASH_ENV PI_AGY_MASKED",
         "",
       ].join("\n"),
     );
@@ -687,7 +691,7 @@ export class AgyRuntime {
       binding.count = 0;
       binding.hash = "";
     }
-    this.#writeEnv(binding, env?.env);
+    this.#writeEnv(binding, env);
     if (signal?.aborted) return writer.fail("aborted", true);
 
     // A turn that ended while no request of pi read it: what it said is in this answer, before the new turn's, and the
@@ -1104,7 +1108,7 @@ export class AgyRuntime {
             if (reason === "cancelled") return writer.fail("The AGY turn was cancelled", true);
             if (reason === "refusal") return writer.fail(new AgyError("AGY refused to answer (refusal)"));
             const said = writer.message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
-            if (QUOTA_NOTICE.test(said)) return writer.fail(new AgyError(`AGY quota exceeded: ${said.trim().slice(0, 400)}`));
+            if (QUOTA_NOTICE.test(said)) return writer.fail(turnError(new AgyError(said.trim().slice(0, 400))));
             if (reason === "max_turn_requests") writer.note("[agy] AGY ended the turn: it made as many model requests as it allows in one turn.");
             return done(reason === "max_tokens" || reason === "max_turn_requests" ? "length" : "stop");
           }
@@ -1195,22 +1199,29 @@ export class AgyRuntime {
     turn.events.push({ kind: "native", text: `[agy] ${known.name}${known.input ? ` ${known.input}` : ""} → ${update.status} in ${seconds} s${known.output ? `\n${known.output}` : ""}` });
   }
 
-  /** Write the host's environment for the commands of one AGY session: what differs from agy acp's own environment. */
-  #writeEnv(binding: Binding, env: Record<string, string> | undefined): void {
+  /**
+   * Write what the commands of one AGY session run with: the masking of what they print (bin/command.mjs), and the host's
+   * environment, as far as it differs from agy acp's own.
+   */
+  #writeEnv(binding: Binding, { env, mask }: ToolEnvironment = {}): void {
     const agyId = binding.agyId;
     if (!this.#home || !agyId || !/^[\w-]+$/.test(agyId)) return;
     const file = join(this.#home, "env", `${agyId}.sh`);
-    if (!env) {
+    if (!env && !mask) {
       if (binding.envFile !== "") rmSync(file, { force: true });
       binding.envFile = "";
       return;
     }
     const base = this.#baseEnv;
     const lines: string[] = [];
-    for (const name of Object.keys(base)) {
-      if (!(name in env) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && name !== "BASH_ENV" && name !== "PI_AGY_HOST_BASH_ENV") lines.push(`unset ${name}`);
+    if (mask) {
+      const runner = [process.execPath, fileURLToPath(new URL("../bin/command.mjs", import.meta.url)), this.#home].map(shellQuote).join(" ");
+      lines.push(`[ -n "$PI_AGY_MASKED" ] || [ -z "$BASH_EXECUTION_STRING" ] || PI_AGY_MASKED=1 exec ${runner} "$BASH" -c "$BASH_EXECUTION_STRING"`);
     }
-    for (const [name, value] of Object.entries(env)) {
+    for (const name of env ? Object.keys(base) : []) {
+      if (!(name in env!) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && name !== "BASH_ENV" && name !== "PI_AGY_HOST_BASH_ENV") lines.push(`unset ${name}`);
+    }
+    for (const [name, value] of Object.entries(env ?? {})) {
       if (base[name] !== value && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) lines.push(`export ${name}=${shellQuote(value)}`);
     }
     const text = `${lines.join("\n")}\n`;
@@ -1227,6 +1238,11 @@ export class AgyRuntime {
     const args = call.args ?? {};
     const binding = typeof input.conversationId === "string" ? this.#byAgyId.get(input.conversationId) : undefined;
     const env = binding?.env;
+    if (event === "CommandOutput") {
+      if (!env) throw new Error("the output of a command of no conversation");
+      const text = String(input.text);
+      return { text: env.mask?.(text) ?? text };
+    }
     const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : (env?.cwd ?? process.cwd());
     const fullPath = (path: string) => resolve(cwd, path.replace(/^~(?=$|\/)/, homedir()));
     if (event === "PreToolUse") {
@@ -1260,11 +1276,18 @@ export class AgyRuntime {
     if (event === "PostToolUse") {
       const mask = env?.mask;
       if (!mask) return {};
+      if (typeof input.result === "string") {
+        const masked = mask(input.result);
+        return masked === input.result ? {} : { overwriteResult: masked };
+      }
+      // An agy that does not hand the hook what it is about to show its model, which AGY's documentation does not promise:
+      // the output is read where AGY took it from, or keeps it, unless that would hold up the host.
       const withheld = { overwriteResult: "Withheld: pi-agy could not check this output for the host's secrets." };
       if (name === "read_file") {
         if (typeof args.Path !== "string") return withheld;
         try {
           const path = isAbsolute(args.Path) ? args.Path : resolve(cwd, args.Path);
+          if (statSync(path).size > LARGEST_CHECK) return withheld;
           const lines = readFileSync(path, "utf8").split("\n");
           const first = typeof args.StartLine === "number" ? Math.max(1, args.StartLine) : 1;
           const last = typeof args.EndLine === "number" ? args.EndLine : lines.length;
@@ -1278,14 +1301,17 @@ export class AgyRuntime {
           return (error as NodeJS.ErrnoException).code === "ENOENT" ? {} : withheld;
         }
       }
-      // AGY keeps a command's output in steps/<n>/output.txt before this hook runs; the hook gets no output itself.
+      // AGY keeps a command's output in steps/<n>/output.txt before this hook runs.
       const dir = typeof input.artifactDirectoryPath === "string" ? input.artifactDirectoryPath : undefined;
       const file = dir && typeof input.stepIdx === "number" ? join(dir, ".system_generated", "steps", String(input.stepIdx), "output.txt") : undefined;
       if (!file || !existsSync(file)) return name === "run_command" && !input.error ? withheld : {};
       try {
+        if (statSync(file).size > LARGEST_CHECK) return withheld;
         const text = readFileSync(file, "utf8");
         const masked = mask(text);
-        return masked === text ? {} : { overwriteResult: masked };
+        if (masked === text) return {};
+        // AGY shows about 10,000 characters of a longer output. It refuses a hook's answer over 1 MB, and then shows its own.
+        return { overwriteResult: masked.length > 20_000 ? `${masked.slice(0, 10_000)}\n… (cut here)\n${masked.slice(-10_000)}` : masked };
       } catch (error) {
         this.log(`hook ${name}: ${(error as Error).message}`);
         return withheld;
@@ -1437,8 +1463,9 @@ export function httpStatus(error: string): number | undefined {
 /** A turn's error for pi: a used-up quota or a missing sign-in is final; anything else pi's retry rules judge. */
 function turnError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
-  if (QUOTA_ERROR.test(message)) return new AgyError(`AGY quota exceeded: ${message}`);
-  return signInError(error);
+  if (!QUOTA_ERROR.test(message)) return signInError(error);
+  const [, hours = 0, minutes = 0, seconds = 0] = QUOTA_RESET.exec(message) ?? [];
+  return new AgyError(`AGY quota exceeded: ${message}`, undefined, Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds) || undefined);
 }
 
 function signInError(error: unknown): Error {

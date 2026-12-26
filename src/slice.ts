@@ -1,6 +1,7 @@
 // One answer to pi: the part of an AGY turn that one model request of pi gets, as pi's assistant message events.
 
-import type { Api, AssistantMessage, AssistantMessageEventStream, Model, ToolCall, Usage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions, ToolCall, Usage } from "@earendil-works/pi-ai";
+import { AgyError } from "./acp.ts";
 
 const zero = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
@@ -11,16 +12,19 @@ export class SliceWriter {
   #ended = false;
 
   readonly #stream: AssistantMessageEventStream;
+  readonly #model: Model<Api>;
+  readonly #onResponse: SimpleStreamOptions["onResponse"];
 
-  constructor(stream: AssistantMessageEventStream, model: Model<Api>, level: string | undefined) {
+  constructor(stream: AssistantMessageEventStream, model: Model<Api>, onResponse: SimpleStreamOptions["onResponse"]) {
     this.#stream = stream;
+    this.#model = model;
+    this.#onResponse = onResponse;
     this.message = {
       role: "assistant",
       content: [],
       api: model.api,
       provider: model.provider,
       model: model.id,
-      ...(level ? { providerThinkingLevel: level } : {}),
       usage: zero(),
       stopReason: "stop",
       timestamp: Date.now(),
@@ -81,11 +85,22 @@ export class SliceWriter {
     return this.message;
   }
 
-  fail(error: unknown, aborted = false): void {
+  /**
+   * End with an error. For a used-up quota whose reset Google names, pi first hears of the 429, as from any provider:
+   * the host then knows when to ask again, and does not ask before.
+   */
+  async fail(error: unknown, aborted = false): Promise<void> {
     if (this.#ended) return;
     this.start();
     this.#close();
     this.#ended = true;
+    if (error instanceof AgyError && error.resetsIn !== undefined) {
+      try {
+        await this.#onResponse?.({ status: 429, headers: { "retry-after": String(error.resetsIn) } }, this.#model);
+      } catch {
+        // The request fails with its own error, not with the listener's.
+      }
+    }
     this.message.stopReason = aborted ? "aborted" : "error";
     this.message.errorMessage = error instanceof Error ? error.message : String(error);
     this.#stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: this.message });

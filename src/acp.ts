@@ -58,9 +58,12 @@ export interface SessionInfo {
 /** An error from the ACP connection or from AGY, with AGY's JSON-RPC code when it gave one. */
 export class AgyError extends Error {
   readonly code: number | undefined;
-  constructor(message: string, code?: number) {
+  /** For a used-up quota: in how many seconds it resets, when Google names it. */
+  readonly resetsIn: number | undefined;
+  constructor(message: string, code?: number, resetsIn?: number) {
     super(message);
     this.code = code;
+    this.resetsIn = resetsIn;
   }
 }
 
@@ -110,14 +113,15 @@ export function agySettingsPath(): string {
 
 /**
  * A new file for the log of an agy acp that pi-agy starts: in agy's own log folder, named as agy names its own, so it
- * is where people look for it.
+ * is where people look for it. With milliseconds, so an agy that replaces another at once does not go on in its log,
+ * where that one says that it stops.
  */
 export function agyLogFile(): string {
   const dir = join(homedir(), ".gemini", "antigravity-cli", "log");
   mkdirSync(dir, { recursive: true });
   const now = new Date();
   const two = (value: number) => String(value).padStart(2, "0");
-  const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}_${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
+  const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}_${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}.${String(now.getMilliseconds()).padStart(3, "0")}`;
   return join(dir, `acp-server-${stamp}-pi-agy-${process.pid}.log`);
 }
 
@@ -194,6 +198,8 @@ const LOG_POLL_MS = 500;
 const FAILED_ATTEMPT = /^[IWEF]\d{4} [\d:.]+\s+(\d+) [^\]]*\] Run: attempt (\d+) failed \((.*)\), retrying in /;
 /** A line of agy's log on an error it reports: E1204 14:44:39.169616     142 errorreport.go:282] agent executor error: … */
 const ERROR_REPORT = /^E\d{4} [\d:.]+\s+\d+ errorreport\.go:\d+\] (.*)$/;
+/** A line of agy's log when it is told to stop: I1225 18:02:00.385730      66 serve.go:74] Received signal terminated, shutting down */
+const STOPPING = /^[IWEF]\d{4} [\d:.]+\s+\d+ [^\]]*\] (?:Received|Got) signal (\w+), shutting down/;
 /** How many of agy's newest error reports pi-agy keeps. */
 const ERRORS_KEPT = 50;
 
@@ -209,6 +215,8 @@ export class AgyProcess {
   readonly #log: { file: string; offset: number; decoder: StringDecoder; rest: string; timer?: NodeJS.Timeout } | undefined;
   /** The newest errors agy's log reported, and when pi-agy read them. */
   readonly #errors: { at: number; text: string }[] = [];
+  /** The signal that told agy to stop, as its log names it. */
+  #stopping: string | undefined;
   readonly ready: Promise<{ version: string; appendSystemPrompt: boolean; resume: boolean; close: boolean }>;
 
   constructor(options: AgyProcessOptions) {
@@ -291,18 +299,26 @@ export class AgyProcess {
     };
   }
 
-  /** A request to AGY; its JSON-RPC errors come back as AgyError with their code. */
+  /**
+   * A request to AGY; its JSON-RPC errors come back as AgyError with their code. An agy that is told to stop (SIGTERM,
+   * such as when memory runs out) ends every open turn as if its model had answered, and exits a moment later: only its
+   * log, written first, tells. What it answers then is an error, in the words pi retries.
+   */
   async request<R>(method: string, params?: unknown): Promise<R> {
     if (this.#exited !== undefined) throw new AgyError(this.#exited);
     if (this.#inFlight++ === 0) this.#hold(true);
+    let result: R;
     try {
-      return await this.#agent.request<R>(method, params);
+      result = await this.#agent.request<R>(method, params);
     } catch (error) {
       const code = (error as { code?: unknown }).code;
-      throw new AgyError(this.#exited ?? (error instanceof Error ? error.message : String(error)), typeof code === "number" ? code : undefined);
+      throw new AgyError(this.#exited ?? this.#stopped() ?? (error instanceof Error ? error.message : String(error)), typeof code === "number" ? code : undefined);
     } finally {
       if (--this.#inFlight === 0) this.#hold(false);
     }
+    const stopped = this.#stopped();
+    if (stopped) throw new AgyError(stopped);
+    return result;
   }
 
   /** Whether the agy process and its pipes keep the host process alive. The log is read while they do. */
@@ -318,6 +334,12 @@ export class AgyProcess {
       clearInterval(log.timer);
       log.timer = undefined;
     }
+  }
+
+  /** Why what agy says does not count any more: it was told to stop, as its log says, the log read up to now. */
+  #stopped(): string | undefined {
+    if (this.#log) this.#readLog();
+    return this.#stopping && `agy acp was told to stop (${this.#stopping}); connection closed`;
   }
 
   /** The errors agy's log reported since a time, the log read up to now. Undefined without a log. */
@@ -356,6 +378,7 @@ export class AgyProcess {
     for (const line of lines) {
       const match = FAILED_ATTEMPT.exec(line);
       if (match) this.#handlers.failedAttempt?.(this, { thread: match[1]!, attempt: Number(match[2]), error: match[3]! });
+      this.#stopping ??= STOPPING.exec(line)?.[1];
       const reported = ERROR_REPORT.exec(line);
       if (reported) {
         this.#errors.push({ at: Date.now(), text: reported[1]! });
