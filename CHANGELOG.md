@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.5 (2026-12-26)
+
+Use this version with Pots 0.9.13 or newer. With an older Pots, a bot whose model's quota is used up waits until the time Google named, and starts no child on that model before it, also when Google resets the quota earlier.
+
+- When the quota is used up and Google names when it resets ("Resets in 87h37m40s"), pi-agy gives pi that time. Pots waits until then; the bot goes on by itself, and is woken when its children stopped for the quota, so it can let them go on. Before, Pots asked every 5 minutes for 6 hours, and then stopped asking. Signing in again ends the wait, also with another Google account. (#3)
+- A turn that `agy acp` cuts because it was told to stop (SIGTERM) is an error that pi retries: the next request starts a new `agy acp`, and the conversation goes on where it was. Before, the cut turn counted as a finished answer.
+- Known secrets are masked in what a command printed when it goes to the background (not on Windows), and in outputs over 1 MB. Before, AGY's model could see them there.
+- A very large output of a command no longer holds up the host.
+- Where the host masks secrets, commands now write to a pipe, not to a terminal, and each takes about 0.16 seconds longer (not on Windows). The README says what that changes.
+
 ## 0.1.4 (2026-12-23)
 
 - When AGY is signed in already, the sign-in offers to keep the Google account or to sign in with a different one. After a switch, pi-agy restarts its `agy acp`: replies in progress go on by themselves on the new account, and conversations keep their AGY sessions. A cancelled or failed sign-in keeps the old account. (#2, thanks to @willhaveconsequences)
